@@ -11,16 +11,10 @@
 
 两份部署手册都是**专门写给 AI 看的自动化指南**，不需要你手动敲命令——把地址或文件发给 AI 后，它会自己检查环境、装依赖、跑测试，只在需要你选方案、扫码或点一次授权时才会停下来问你。
 
-* **只组 Telegram 多 AI 群**：把 [agent-deploy.md](./agent-deploy.md) 原样发给 AI，复制下面这句发给它即可：
+* **只组 Telegram 多 AI 群**：不需要拉整个仓库，直接复制下面这句把单文件地址发给 AI（若已手动上传了 [agent-deploy.md](./agent-deploy.md)，直接让它按文件内容执行即可）：
 
   ```text
-  按照文件内容执行任务
-  ```
-
-  *(也可以直接把仓库地址发给 AI，让它自己拉取后执行：)*
-
-  ```text
-  把 https://github.com/he1pu/muse-team-kit.git 拉到 ~/workspace/muse-team-kit，然后按里面的 agent-deploy.md 执行任务。
+  阅读 https://raw.githubusercontent.com/he1pu/muse-team-kit/main/agent-deploy.md 并按照文件内容执行任务
   ```
 
 * **只给 Muse 沙盒装自动审批**：直接复制下面这句发给 AI（如果本地已经放好了 [MuseAutoApprove/](./MuseAutoApprove/) 和 [muse-auto-approve.md](./muse-auto-approve.md)，直接说按 `muse-auto-approve.md` 执行也行）：
