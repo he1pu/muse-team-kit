@@ -10,10 +10,12 @@
 ### 拿到手怎么让 AI 开始干活？
 
 * **只组 Telegram 多 AI 群**：把 [agent-deploy.md](./agent-deploy.md) 原样发给 AI，跟它说一句「**按照文件内容执行任务**」即可。
-* **只给 Muse 沙盒装自动审批**：把 [MuseAutoApprove/](./MuseAutoApprove/) 文件夹和 [muse-auto-approve.md](./muse-auto-approve.md) 一起放进 AI 工作区，说「**按 `muse-auto-approve.md` 执行任务**」。
-* **两套都要（用 Muse 建 Telegram 团队）**：两份文件都在工作区时，别只说“按文件执行”，直接告诉它顺序：  
-  > **“先按 `muse-auto-approve.md` 给本机装好自动审批，完成后再按 `agent-deploy.md` 开始组群协作。”**  
-  *(也可以先建完群，再让总管 AI 把 `MuseAutoApprove/` 代码分头下发给需要它的 Muse 员工——注意别装到非 Muse 的员工上。)*
+* **只给 Muse 沙盒装自动审批**：直接把仓库地址发给 AI，跟它说：  
+  > **“把 `https://github.com/he1pu/muse-team-kit.git` 拉到 `~/workspace/muse-team-kit`，然后按里面的 `muse-auto-approve.md` 执行任务。”**  
+  *(如果本地已经放好了 [MuseAutoApprove/](./MuseAutoApprove/) 和 [muse-auto-approve.md](./muse-auto-approve.md)，直接说按 `muse-auto-approve.md` 执行也行。)*
+* **两套都要（用 Muse 建 Telegram 团队）**：直接把仓库地址发给第一个 AI，告诉它顺序：  
+  > **“把 `https://github.com/he1pu/muse-team-kit.git` 拉到 `~/workspace/muse-team-kit`，先按 `muse-auto-approve.md` 给本机装好自动审批，完成后再按 `agent-deploy.md` 开始组群协作。”**  
+  *(也可以先建完群，再让总管 AI 把仓库里的 `MuseAutoApprove/` 代码分头下发给需要它的 Muse 员工——注意别装到非 Muse 的员工上。)*
 
 ---
 

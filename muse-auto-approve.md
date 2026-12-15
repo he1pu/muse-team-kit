@@ -106,10 +106,20 @@ export PATH="$HOME/.local/bin:$PATH"
 node -v && npm -v
 ```
 
-进入 `MuseAutoApprove/` 装依赖并运行安装后自测（不出网、不发邮件、不改写 `data/`）：
+拉取代码（若当前工作区尚未拉取仓库）并进入 `MuseAutoApprove/` 装依赖、运行安装后自测（不出网、不发邮件、不改写 `data/`）：
 
 ```bash
-APP="./MuseAutoApprove"   # 若在其他路径运行，请替换为实际 MuseAutoApprove 目录
+# 若尚未拉取仓库，先 clone 到 $HOME/workspace/muse-team-kit（重建不丢）
+if [ -d "./MuseAutoApprove" ]; then
+  APP="$(pwd)/MuseAutoApprove"
+else
+  mkdir -p "$HOME/workspace"
+  [ -d "$HOME/workspace/muse-team-kit/.git" ] \
+    && git -C "$HOME/workspace/muse-team-kit" pull --ff-only \
+    || git clone https://github.com/he1pu/muse-team-kit.git "$HOME/workspace/muse-team-kit"
+  APP="$HOME/workspace/muse-team-kit/MuseAutoApprove"
+fi
+
 cd "$APP"
 mkdir -p data log && chmod 700 data log
 
@@ -117,11 +127,11 @@ npm install --no-audit --no-fund
 npm test
 ```
 
-> **首次装包的鸡生蛋**：`npm install` 访问 `registry.npmjs.org` 时，若自动审批尚未启动，平台会弹审批卡片，需要用户手动点一次「允许」。
+> **首次拉取与装包的鸡生蛋**：`git clone` / `npm install` 访问 `github.com`、`registry.npmjs.org` 时，若自动审批尚未启动，平台会弹审批卡片，需要用户手动点一次「允许」。
 
 ### ② 💬 对用户说
 
-> 📦 开始安装 `MuseAutoApprove` 依赖并做语法校验。如果此时平台弹出 `npmjs.org` 或 `nodejs.org` 的审批卡片，**请手动点一次允许**（装完启动后后续域名就会自动审批）。
+> 📦 开始拉取 `MuseAutoApprove` 代码并安装依赖。如果此时平台弹出 `github.com`、`npmjs.org` 或 `nodejs.org` 的审批卡片，**请手动点一次允许**（装完启动后后续域名就会自动审批）。
 
 ### ③ 🙋 用户手动做
 
@@ -353,7 +363,7 @@ Muse 虚拟机重启或重建后，内存中的后台进程会消失，但 `$HOM
 当 AI 感知到虚拟机刚重启（或唤醒后的首轮检查）时，按以下逻辑执行一次自检：
 
 ```bash
-APP="$HOME/workspace/muse-group/MuseAutoApprove"   # 按实际持久化路径调整
+APP="$HOME/workspace/muse-team-kit/MuseAutoApprove"   # 按实际持久化路径调整
 export PATH="$HOME/.local/bin:$PATH"
 BOOT_MARK="/tmp/.maa-boot-checked"
 
