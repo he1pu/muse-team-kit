@@ -17,6 +17,8 @@
   > **“把 `https://github.com/he1pu/muse-team-kit.git` 拉到 `~/workspace/muse-team-kit`，先按 `muse-auto-approve.md` 给本机装好自动审批，完成后再按 `agent-deploy.md` 开始组群协作。”**  
   *(也可以先建完群，再让总管 AI 把仓库里的 `MuseAutoApprove/` 代码分头下发给需要它的 Muse 员工——注意别装到非 Muse 的员工上。)*
 
+> **目录与清理提醒**：装 `MuseAutoApprove` 时仓库目录不必死绑 `~/workspace/muse-team-kit` 这个名字，**只要放在 `$HOME` 下的持久目录里即可**（**千万不要放 `/tmp`**，虚拟机重建会清掉；用默认路径的好处是和重启自检脚本默认路径一致）。另外，**装完后不要删掉 `MuseAutoApprove/` 所在的仓库目录**——守护进程的代码、依赖、登录会话和策略配置全在里面常驻使用；只有安装过程中顺带下载 Node 的临时目录（如 `/tmp/ni/`）或过期的旧 Cookie 备份（`data/cookies.json.bak.*`）可以按需清理。
+
 ---
 
 ## 一、Telegram 多 AI 群怎么开局？（3 步搞定）
