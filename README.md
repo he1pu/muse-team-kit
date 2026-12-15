@@ -11,12 +11,29 @@
 
 两份部署手册都是**专门写给 AI 看的自动化指南**，不需要你手动敲命令——把地址或文件发给 AI 后，它会自己检查环境、装依赖、跑测试，只在需要你选方案、扫码或点一次授权时才会停下来问你。
 
-* **只组 Telegram 多 AI 群**：把 [agent-deploy.md](./agent-deploy.md) 原样发给 AI，跟它说一句「**按照文件内容执行任务**」即可。
-* **只给 Muse 沙盒装自动审批**：直接把仓库地址发给 AI，跟它说：  
-  > **“把 `https://github.com/he1pu/muse-team-kit.git` 拉到 `~/workspace/muse-team-kit`，然后按里面的 `muse-auto-approve.md` 执行任务。”**  
-  *(如果本地已经放好了 [MuseAutoApprove/](./MuseAutoApprove/) 和 [muse-auto-approve.md](./muse-auto-approve.md)，直接说按 `muse-auto-approve.md` 执行也行。)*
-* **两套都要（用 Muse 建 Telegram 团队）**：**先后顺序无所谓，怎么顺手怎么来**（先装自动审批可以在全自动建群时少点几次外联弹窗；先建群再由总管 AI 分头给 Muse 员工补装也完全可以——注意别装到非 Muse 的员工上）。直接把仓库地址发给 AI 说一句即可，例如：  
-  > **“把 `https://github.com/he1pu/muse-team-kit.git` 拉到 `~/workspace/muse-team-kit`，按里面的 `muse-auto-approve.md` 装好自动审批，再按 `agent-deploy.md` 组群协作（或先组群再装自动审批）。”**
+* **只组 Telegram 多 AI 群**：把 [agent-deploy.md](./agent-deploy.md) 原样发给 AI，复制下面这句发给它即可：
+
+  ```text
+  按照文件内容执行任务
+  ```
+
+  *(也可以直接把仓库地址发给 AI，让它自己拉取后执行：)*
+
+  ```text
+  把 https://github.com/he1pu/muse-team-kit.git 拉到 ~/workspace/muse-team-kit，然后按里面的 agent-deploy.md 执行任务。
+  ```
+
+* **只给 Muse 沙盒装自动审批**：直接复制下面这句发给 AI（如果本地已经放好了 [MuseAutoApprove/](./MuseAutoApprove/) 和 [muse-auto-approve.md](./muse-auto-approve.md)，直接说按 `muse-auto-approve.md` 执行也行）：
+
+  ```text
+  把 https://github.com/he1pu/muse-team-kit.git 拉到 ~/workspace/muse-team-kit，然后按里面的 muse-auto-approve.md 执行任务。
+  ```
+
+* **两套都要（用 Muse 建 Telegram 团队）**：**先后顺序无所谓，怎么顺手怎么来**（先装自动审批可以在全自动建群时少点几次外联弹窗；先建群再由总管 AI 分头给 Muse 员工补装也完全可以——注意别装到非 Muse 的员工上）。复制下面这句发给 AI：
+
+  ```text
+  把 https://github.com/he1pu/muse-team-kit.git 拉到 ~/workspace/muse-team-kit，按里面的 muse-auto-approve.md 装好自动审批，再按 agent-deploy.md 组群协作（或先组群再装自动审批）。
+  ```
 
 > **目录与清理提醒**：装 `MuseAutoApprove` 时仓库目录不必死绑 `~/workspace/muse-team-kit` 这个名字，**只要放在 `$HOME` 下的持久目录里即可**（**千万不要放 `/tmp`**，虚拟机重建会清掉；用默认路径的好处是和重启自检脚本默认路径一致）。另外，**装完后不要删掉 `MuseAutoApprove/` 所在的仓库目录**——守护进程的代码、依赖、登录会话和策略配置全在里面常驻使用；只有安装过程中顺带下载 Node 的临时目录（如 `/tmp/ni/`）或过期的旧 Cookie 备份（`data/cookies.json.bak.*`）可以按需清理。
 
