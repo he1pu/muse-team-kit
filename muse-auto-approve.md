@@ -268,7 +268,49 @@ timeout 90 node muse-daemon.cjs --once --dry; echo "rc=$?"
 tail -n 5 log/daemon-log.ndjson      # 期望看到 connected + heartbeat
 ```
 
-启动常驻守护进程（**按用户选定的策略二选一**）：
+启动常驻守护进程（**优先使用 `systemd` 自愈；无 `systemd` 时用 `nohup` 后台**）：
+
+**方式 A（推荐：沙盒有 `systemd` 且有写 `/etc/systemd/system` 权限）**：
+
+```bash
+APP_DIR="$(pwd)"
+NODE_BIN="$(command -v node)"
+NODE_DIR="$(dirname "$NODE_BIN")"
+
+# 若此前跑过 nohup 实例，先优雅停掉避免与 systemd 抢 pid 锁
+[ -f "$APP_DIR/data/muse-daemon.pid" ] && touch "$APP_DIR/data/muse-daemon.stop" && sleep 12
+rm -f "$APP_DIR/data/muse-daemon.stop"
+
+# 策略 A 用 --always --fallback-once；策略 B 请改成 --decision allow_once
+cat > /etc/systemd/system/muse-auto-approve.service <<EOF
+[Unit]
+Description=MuseAutoApprove Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=${APP_DIR}
+Environment=PATH=${NODE_DIR}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ConditionPathExists=!${APP_DIR}/data/muse-daemon.stop
+ExecStart=${NODE_BIN} ${APP_DIR}/muse-daemon.cjs --loop 10000 --always --fallback-once
+Restart=on-failure
+RestartSec=10
+RestartPreventExitStatus=2 75
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now muse-auto-approve
+sleep 3
+systemctl is-active muse-auto-approve
+```
+
+*(如设置了 `MUSE_PROXY`，可在 `[Service]` 中加一行 `Environment=MUSE_PROXY=http://127.0.0.1:7890`。)*
+
+**方式 B（无 `systemd` 或无 root 权限时用 `nohup` 后台）**：
 
 ```bash
 # 策略 A（默认，永久允许 + 失败回退 allow_once）：
@@ -319,6 +361,8 @@ node work/policy.cjs clear                                             # 恢复�
 APP="./MuseAutoApprove"; cd "$APP"
 
 pgrep -fa "[m]use-daemon.cjs"                 # 查看守护进程
+systemctl status muse-auto-approve --no-pager 2>/dev/null || true   # 若使用 systemd 托管
+journalctl -u muse-auto-approve -n 30 --no-pager 2>/dev/null || true
 node muse-daemon.cjs --check                  # 本地体检（不出网，含当前策略来源）
 tail -f log/daemon-log.ndjson                 # 实时主日志
 tail -n 20 log/auto-approve-log.ndjson        # 近期审批决策日志（含 policy_reloaded 记录）
@@ -332,8 +376,10 @@ node work/policy.cjs set --paused                # 暂停批单（仍维持 5 �
 node work/policy.cjs set --resume --always       # 恢复并切为永久允许（放宽，须经用户/owner 确认）
 node work/policy.cjs clear                       # 删掉策略文件，恢复启动命令行默认值
 
-touch data/muse-daemon.stop                   # 优雅停止（10 秒内退出）
-rm -f data/muse-daemon.stop                   # 解除停止标记（之后手动重拉起）
+touch data/muse-daemon.stop                   # 优雅停止（10 秒内退出；systemd 亦不会强拉）
+systemctl stop muse-auto-approve 2>/dev/null || true
+rm -f data/muse-daemon.stop                   # 解除停止标记（之后手动或 systemctl start 拉起）
+systemctl start muse-auto-approve 2>/dev/null || true
 rm -f data/LOGIN_BLOCKED data/login-attempts.json  # 人工确认账号后解除登录熔断
 ```
 
@@ -356,22 +402,26 @@ rm -f data/LOGIN_BLOCKED data/login-attempts.json  # 人工确认账号后解除
 
 ## 八、虚拟机重启自检与多 AI 协作下发（仅针对 Muse AI 节点）
 
-### 8.1 虚拟机重启后守护状态自检（正常静默、异常才报告）
+### 8.1 虚拟机重启 / 重建后守护状态自检（正常静默、异常才报告）
 
-Muse 虚拟机重启或重建后，内存中的后台进程会消失，但 `$HOME` 下的文件会保留（因此务必把 `MuseAutoApprove/` 和 Node 放在 `$HOME` 持久化目录中，如 `~/workspace/` 与 `~/.local/bin`）。
+* **普通重启（reboot）**：若已按第六章配好 `muse-auto-approve.service`，`systemd` 会在开机时自动拉起守护进程（且因配了 `RestartPreventExitStatus=2 75`，缺会话或熔断时不会死循环），无需 AI 干预。
+* **整机重建（系统盘重置）**：`/etc/systemd/system/*.service` 会被清掉，但 `$HOME` 下的 `MuseAutoApprove/` 和 `~/.local/bin/node` 会保留（因此务必放在 `$HOME` 持久化目录中）。
 
-当 AI 感知到虚拟机刚重启（或唤醒后的首轮检查）时，按以下逻辑执行一次自检：
+当 AI 感知到虚拟机刚重启/重建（或唤醒后的首轮检查）时，按以下逻辑执行一次自检：
 
 ```bash
 APP="$HOME/workspace/muse-team-kit/MuseAutoApprove"   # 按实际持久化路径调整
 export PATH="$HOME/.local/bin:$PATH"
 BOOT_MARK="/tmp/.maa-boot-checked"
+SVC_FILE="/etc/systemd/system/muse-auto-approve.service"
 
 # 0) 本次开机已自检并通过 → 静默退出
 [ -e "$BOOT_MARK" ] && exit 0
 
-# 1) 进程已在运行，或处于人工维护模式（muse-daemon.stop）→ 静默结束，不打扰用户
-if pgrep -fa "[m]use-daemon.cjs" >/dev/null 2>&1 || [ -e "$APP/data/muse-daemon.stop" ]; then
+# 1) 进程已在运行（或 systemd 服务已活跃），或处于人工维护模式（muse-daemon.stop）→ 静默结束
+if pgrep -fa "[m]use-daemon.cjs" >/dev/null 2>&1 \
+   || systemctl is-active -q muse-auto-approve 2>/dev/null \
+   || [ -e "$APP/data/muse-daemon.stop" ]; then
   touch "$BOOT_MARK"
   exit 0
 fi
@@ -386,14 +436,42 @@ fi
 cd "$APP" && node muse-daemon.cjs --check >/dev/null 2>&1
 rc=$?
 if [ "$rc" -eq 0 ]; then
-  # 按原本选定策略自动拉起（策略 B 请把下面参数改为 --decision allow_once）
-  nohup node muse-daemon.cjs --loop 10000 --always --fallback-once >> log/muse-console.log 2>&1 &
-  sleep 3
-  if pgrep -fa "[m]use-daemon.cjs" >/dev/null 2>&1; then
+  # 若本机有 systemd 且服务文件被整机重建清掉了，自动补回 systemd 自愈；否则回退 nohup
+  if command -v systemctl >/dev/null 2>&1 && [ -w /etc/systemd/system ]; then
+    NODE_BIN="$(command -v node)"
+    NODE_DIR="$(dirname "$NODE_BIN")"
+    cat > "$SVC_FILE" <<EOF
+[Unit]
+Description=MuseAutoApprove Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=${APP}
+Environment=PATH=${NODE_DIR}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ConditionPathExists=!${APP}/data/muse-daemon.stop
+ExecStart=${NODE_BIN} ${APP}/muse-daemon.cjs --loop 10000 --always --fallback-once
+Restart=on-failure
+RestartSec=10
+RestartPreventExitStatus=2 75
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable --now muse-auto-approve
+    sleep 3
+  else
+    # 无 systemd 时回退 nohup（策略 B 请把参数改为 --decision allow_once）
+    nohup node muse-daemon.cjs --loop 10000 --always --fallback-once >> log/muse-console.log 2>&1 &
+    sleep 3
+  fi
+  if pgrep -fa "[m]use-daemon.cjs" >/dev/null 2>&1 || systemctl is-active -q muse-auto-approve 2>/dev/null; then
     touch "$BOOT_MARK"
     exit 0   # 拉起成功，静默
   fi
-  echo "ABNORMAL: 重启后自动拉起 MuseAutoApprove 失败，请查看 log/muse-console.log"
+  echo "ABNORMAL: 重启后自动拉起 MuseAutoApprove 失败，请查看 log/muse-console.log 或 journalctl -u muse-auto-approve"
   exit 1
 else
   echo "ABNORMAL: MuseAutoApprove 无法启动（check rc=$rc），需重新登录或补发 6 位验证码"

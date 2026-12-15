@@ -19,7 +19,7 @@
  *   3) 自愈: 有密码凭据时会话失效 -> 自动全链登录；无密码凭据时若已有有效 cookies.json 仍可直接运行
  *
  * 日志: log/daemon-log.ndjson + log/auto-approve-log.ndjson（decide 记录同格式）
- * 停止: 写 data/muse-daemon.stop 或 Ctrl+C
+ * 停止: 写 data/muse-daemon.stop、Ctrl+C（SIGINT）或 systemd stop（SIGTERM）
  * 熔断: 自动登录撞验证码/限流/VM 鉴权失败时写 data/LOGIN_BLOCKED 并以 75 退出（见 work/login-guard.cjs），
  *       标记存在时拒绝启动；人工处理后 rm data/LOGIN_BLOCKED data/login-attempts.json
  */
@@ -284,7 +284,15 @@ async function connectWithHeal(rpc) {
     process.exit(0);
   }
   let stopped = false;
-  process.on('SIGINT', () => { stopped = true; log({ event: 'sigint' }); try { conn.ws.close(); } catch {} process.exit(0); });
+  function shutdown(sig) {
+    if (stopped) return;
+    stopped = true;
+    log({ event: String(sig).toLowerCase() });
+    try { conn.ws.close(); } catch {}
+    process.exit(0);
+  }
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
   let lastTouch = Date.now();  // connect() 刚 mint 过 token，无需立刻再 touch
   let lastTrim  = Date.now();  // 日志裁剪计时器
   while (!stopped) {
