@@ -29,8 +29,8 @@ license: MIT
 仓库采用 3 目录解耦架构：`muse-core/`（公共底座） + `MuseAutoApprove/`（仅自动审批） + `MuseClient/`（仅聊天与设置）。
 
 * **仅部署 `MuseClient`**：只需保留 `muse-core/` + `MuseClient/` 两个目录；
-* **与 `MuseAutoApprove` 同时部署**：三个目录放同一父目录下，**自动共享同一份 `data/cookies.json` 登录会话**（登录一次，自动审批每 5 分钟顺带续期，双方永不掉线）；
-* **主控同时管理多个 Muse 账号**：给每条命令传 `--data-dir /path/to/acct-<名称>`（或设 `MUSE_DATA_DIR`）即可彻底隔离各自的 `cookies.json` 与 `muse-config.json`。
+* **与 `MuseAutoApprove` 同时部署**：三个目录放同一父目录下，**自动共享同一份 `data/cookies.json` 登录会话与 `data/proxy.json` 网络代理**（登录一次、配一次代理，两边走同一网络出口防风控，自动审批每 5 分钟顺带续期，双方永不掉线）；
+* **主控同时管理多个 Muse 账号**：给每条命令传 `--data-dir /path/to/acct-<名称>`（或设 `MUSE_DATA_DIR`）即可彻底隔离各自的 `cookies.json`、`proxy.json` 与 `muse-config.json`。
 
 ### 从零安装依赖与离线自测
 
@@ -122,6 +122,19 @@ npm --prefix MuseClient test
   ```
 * **休眠 VM 自动唤醒**：`muse-core` 连接 WebSocket 时若遇 `502/503`（VM 休眠），会自动调用官方 `POST /api/hatch/vm/wake` 唤醒并等待就绪，无需人工打开网页。
 
+### 安装验收完成后对用户说（自动汇报当前状态与可调项）
+
+安装或登录完成后，跑一次 `node MuseClient/muse-cli.cjs auth status` 和 `node MuseClient/muse-cli.cjs quota` 确认可用，然后**主动**用简洁的大白话向用户汇报当前配置和可改选项：
+
+> ▶️ Muse 轻量控制客户端已就绪，下面是你当前的配置清单：
+> - **账号与额度**：当前已登录 `<邮箱>`（`<与自动审批共用一套登录 / 独立登录>`），剩余额度 `<免费与额外额度概览>`。
+> - **网络与代理**：当前出口是 `<直连 / 经代理 http://...>`（已与同目录下的自动审批共享同一出口，防止同账号不同 IP 触发风控）。
+> - **对话与改设置习惯**：默认能通过对话让 AI 自己改的（例如浏览器/文件权限等）先走对话，AI 改不了的再直接走快捷接口。
+> - **与自动审批协同**：如果后台开着自动审批，发对话遇到审批单时可选择交给后台自动放行，或由本次命令直接处理，互不抢单。
+> - **可调配置**：支持切换代理/直连（`proxy set` / `proxy clear`）、指定多账号数据目录、调整对话超时时间，以及临时开启/关闭工具审批方式。
+>
+> 💡 **怎么调整？** 之后不管是聊天、查额度、改权限、切换账号还是调整这些设置，**直接用自然语言告诉我就行，我会帮你操作好。**
+
 ---
 
 ## 四、主控 AI 常用操作指令
@@ -195,6 +208,12 @@ node MuseClient/muse-cli.cjs connectors disconnect <id> --confirm
 node MuseClient/muse-cli.cjs quota
 node MuseClient/muse-cli.cjs quota --raw
 
+# 网络代理设置（写入共享 data/proxy.json，与 MuseAutoApprove 自动同步同一出口）
+node MuseClient/muse-cli.cjs proxy get
+node MuseClient/muse-cli.cjs proxy set http://127.0.0.1:7890
+node MuseClient/muse-cli.cjs proxy clear
+# 也可单次临时覆盖：任意命令附加 --proxy http://127.0.0.1:7890 或 --no-proxy
+
 # 消息通道 / 数据控制 / 设备
 node MuseClient/muse-cli.cjs channels status
 node MuseClient/muse-cli.cjs data training-get
@@ -219,7 +238,9 @@ node MuseClient/muse-cli.cjs devices unpair <node_id> --confirm
 
 ### 1. 修改常用运行参数（单次或环境变量生效，无需重启）
 * **切换账号 / 多账号隔离**：命令行加 `--data-dir /path/to/acct-b`，或设置环境变量 `MUSE_DATA_DIR`。
-* **指定独立代理节点**：设置 `MUSE_PROXY=http://127.0.0.1:7890`。
+* **统一或切换网络代理（推荐共享防风控）**：
+  * `node MuseClient/muse-cli.cjs proxy set http://127.0.0.1:7890`（写入共享 `data/proxy.json`，与同一 `data/` 下的 `MuseAutoApprove` 自动保持同一出口，运行中的守护进程 ≤ 2 秒自动重连切换）；切回直连用 `proxy clear`。
+  * 单次临时覆盖可加命令行参数 `--proxy <url>` / `--no-proxy`（支持 `http://` 与 `https://`），或环境变量 `MUSE_PROXY`（优先级：命令行 > `MUSE_PROXY` > `data/proxy.json` > 直连）。
 * **调整对话超时 / 历史条数 / 显式临时审批**：`--timeout <ms>`、`--limit <n>`、`--approve allow_once`。
 * **强制指定 VM**：设置 `MUSE_VM_ID=<vm_id>`（或 `--vm-id <vm_id>`）。
 

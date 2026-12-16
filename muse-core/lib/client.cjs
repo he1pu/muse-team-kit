@@ -10,7 +10,7 @@
 const fs = require('fs');
 const crypto = require('crypto');
 const { StringDecoder } = require('string_decoder');
-const { installProxy, createWS, UA } = require('./proxy.cjs');
+const { resolveProxy, fetchWithProxy, createWS, UA } = require('./proxy.cjs');
 const { resolvePaths, writeSecretJson } = require('./paths.cjs');
 const { NoiseXXInitiator, NoiseTransport, te, pbBytes, pbConcatFields } = require('./noise.cjs');
 const { ROUTES } = require('./routes.cjs');
@@ -70,7 +70,6 @@ function rollCookiesFromResponse(res, cookiePath) {
 }
 
 async function fetchMuseApi(apiPath, opts = {}) {
-  installProxy();
   const paths = resolvePaths(opts);
   const method = opts.method || 'GET';
   const headers = {
@@ -82,7 +81,7 @@ async function fetchMuseApi(apiPath, opts = {}) {
   if (opts.body !== undefined && method !== 'GET') {
     init.body = typeof opts.body === 'string' ? opts.body : JSON.stringify(opts.body);
   }
-  const res = await fetch('https://muse.ai' + apiPath, init);
+  const res = await fetchWithProxy('https://muse.ai' + apiPath, init, opts);
   rollCookiesFromResponse(res, paths.COOKIE_PATH);
   const text = await res.text();
   let json = null;
@@ -121,17 +120,17 @@ function parseFlightActionResponse(text) {
 
 const discoveredActionIds = new Map();
 
-async function discoverServerActionId(actionName, cookieHeader) {
-  const htmlRes = await fetch('https://muse.ai/', {
+async function discoverServerActionId(actionName, cookieHeader, opts = {}) {
+  const htmlRes = await fetchWithProxy('https://muse.ai/', {
     headers: { 'User-Agent': UA, Accept: 'text/html', Cookie: cookieHeader },
-  });
+  }, opts);
   const html = await htmlRes.text();
   const chunks = [...new Set([...html.matchAll(/\/_next\/static\/immutable\/chunks\/[^"'\s\\]+\.js/g)].map(m => m[0]))];
   const re = new RegExp(`"([0-9a-f]{40,})"[^)]{0,80}"${actionName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`);
   for (let i = 0; i < chunks.length; i += 12) {
     const found = await Promise.all(chunks.slice(i, i + 12).map(async (c) => {
       try {
-        const js = await (await fetch('https://muse.ai' + c, { headers: { 'User-Agent': UA } })).text();
+        const js = await (await fetchWithProxy('https://muse.ai' + c, { headers: { 'User-Agent': UA } }, opts)).text();
         if (!js.includes(actionName)) return null;
         const m = re.exec(js);
         return m ? m[1] : null;
@@ -146,12 +145,11 @@ async function discoverServerActionId(actionName, cookieHeader) {
 }
 
 async function callServerAction(actionId, args = [], opts = {}) {
-  installProxy();
   const paths = resolvePaths(opts);
   const cookie = readHatchSessHeader(paths.COOKIE_PATH);
   const pagePath = opts.pagePath || '/';
   const invoke = async (id) => {
-    const res = await fetch('https://muse.ai' + pagePath, {
+    const res = await fetchWithProxy('https://muse.ai' + pagePath, {
       method: 'POST',
       headers: {
         ...BROWSER_HDR,
@@ -172,7 +170,7 @@ async function callServerAction(actionId, args = [], opts = {}) {
   const cachedId = (opts.actionName && discoveredActionIds.get(opts.actionName)) || actionId;
   let r = await invoke(cachedId);
   if ((!r.ok || r.parsed === null) && opts.actionName) {
-    const freshId = await discoverServerActionId(opts.actionName, cookie);
+    const freshId = await discoverServerActionId(opts.actionName, cookie, opts);
     if (freshId && freshId !== cachedId) {
       discoveredActionIds.set(opts.actionName, freshId);
       r = await invoke(freshId);
@@ -207,7 +205,6 @@ async function discoverVm(opts = {}) {
 }
 
 async function mintToken(opts = {}) {
-  installProxy();
   const paths = resolvePaths(opts);
   const vm = opts.vm || await discoverVm(opts);
   const vmAddress = `https://${vm.vmId}.metaaivm.com/`;
@@ -215,11 +212,11 @@ async function mintToken(opts = {}) {
   let res;
   let txt = '';
   for (let i = 1; i <= 5; i++) {
-    res = await fetch('https://muse.ai/api/hatch/token', {
+    res = await fetchWithProxy('https://muse.ai/api/hatch/token', {
       method: 'POST',
       headers: { ...BROWSER_HDR, Cookie: readHatchSessHeader(paths.COOKIE_PATH) },
       body: JSON.stringify({ vmAddress, vmName: vm.vmName }),
-    });
+    }, opts);
     txt = await res.text();
     if (res.ok) break;
     if (res.status === 403 && i < 5) {
@@ -645,7 +642,7 @@ async function wakeVm(opts = {}) {
 
 async function openNoiseConnection(vm, cred, opts = {}) {
   const url = buildWsUrl(vm.vmId, cred.token, cred.notary_token || null);
-  const ws = createWS(url);
+  const ws = createWS(url, {}, opts);
   ws.binaryType = 'arraybuffer';
 
   await new Promise((res, rej) => {
@@ -682,7 +679,7 @@ async function openNoiseConnection(vm, cred, opts = {}) {
 }
 
 async function connect(opts = {}) {
-  installProxy();
+  resolveProxy(opts);
   const vm = await discoverVm(opts);
   const cred = await mintToken({ ...opts, vm });
   try {

@@ -170,6 +170,95 @@ async function stepAsync(name, fn) {
       assert.strictEqual(parsed.success, true);
       assert.strictEqual(parsed.subscription.topupBalance, 40000000);
     });
+
+    await stepAsync('proxy 解析优先级、0600 落盘、防直连泄漏及本地 HTTP 代理真实透传', async () => {
+      const http = require('http');
+      const {
+        normalizeProxyUrl,
+        maskProxyUrl,
+        setProxyConfig,
+        clearProxyConfig,
+        resolveProxy,
+        fetchWithProxy,
+      } = require('../lib/proxy.cjs');
+      const { resolvePaths } = require('../lib/paths.cjs');
+
+      assert.strictEqual(normalizeProxyUrl('127.0.0.1:7890'), 'http://127.0.0.1:7890');
+      assert.strictEqual(normalizeProxyUrl('http://user:s3cr3t@127.0.0.1:7890/'), 'http://user:s3cr3t@127.0.0.1:7890');
+      assert.strictEqual(maskProxyUrl('http://user:s3cr3t@127.0.0.1:7890'), 'http://user:***@127.0.0.1:7890');
+      assert.throws(() => normalizeProxyUrl('socks5://127.0.0.1:1080'), /仅支持 http:\/\/ 或 https:\/\//);
+
+      const proxyDataDir = path.join(tmpDir, 'proxy-data');
+      const saved = setProxyConfig('127.0.0.1:7890', { dataDir: proxyDataDir });
+      const pPaths = resolvePaths({ dataDir: proxyDataDir });
+      assert.strictEqual(saved.path, pPaths.PROXY_CONFIG_PATH);
+      assert.strictEqual(fs.statSync(pPaths.PROXY_CONFIG_PATH).mode & 0o777, 0o600);
+
+      const prevEnv = process.env.MUSE_PROXY;
+      delete process.env.MUSE_PROXY;
+      try {
+        assert.deepStrictEqual(
+          { url: resolveProxy({ dataDir: proxyDataDir }).url, source: resolveProxy({ dataDir: proxyDataDir }).source },
+          { url: 'http://127.0.0.1:7890', source: 'file' }
+        );
+        process.env.MUSE_PROXY = 'http://10.0.0.2:8080';
+        assert.strictEqual(resolveProxy({ dataDir: proxyDataDir }).source, 'env');
+        assert.strictEqual(resolveProxy({ dataDir: proxyDataDir }).url, 'http://10.0.0.2:8080');
+        assert.strictEqual(resolveProxy({ dataDir: proxyDataDir, proxy: 'http://10.0.0.3:9090' }).source, 'argument');
+        assert.strictEqual(resolveProxy({ dataDir: proxyDataDir, noProxy: true }).url, null);
+        assert.strictEqual(resolveProxy({ dataDir: proxyDataDir, noProxy: true }).source, 'argument');
+
+        delete process.env.MUSE_PROXY;
+        fs.writeFileSync(pPaths.PROXY_CONFIG_PATH, '{broken-json');
+        assert.throws(() => resolveProxy({ dataDir: proxyDataDir }), /代理配置文件损坏/);
+
+        assert.strictEqual(clearProxyConfig({ dataDir: proxyDataDir }).removed, true);
+        assert.strictEqual(resolveProxy({ dataDir: proxyDataDir }).source, 'direct');
+
+        // 起一个本地 mock HTTP 代理（同时支持 CONNECT 隧道与普通代理请求），验证 fetchWithProxy 确实按 data/proxy.json 转发
+        let proxyHits = 0;
+        const mockProxy = http.createServer((req, res) => {
+          proxyHits++;
+          res.writeHead(200, { 'Content-Type': 'application/json', Connection: 'close' });
+          res.end(JSON.stringify({ via: 'mock-proxy', url: req.url }));
+        });
+        mockProxy.on('connect', (req, sock) => {
+          proxyHits++;
+          sock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+          sock.once('data', () => {
+            sock.end('HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{"via":"mock-proxy"}');
+          });
+        });
+        await new Promise((resolve) => mockProxy.listen(0, '127.0.0.1', resolve));
+        const port = mockProxy.address().port;
+        try {
+          setProxyConfig(`http://127.0.0.1:${port}`, { dataDir: proxyDataDir });
+          const r = await fetchWithProxy('http://mock.invalid/ping', {}, { dataDir: proxyDataDir });
+          const j = await r.json();
+          assert.strictEqual(j.via, 'mock-proxy');
+          assert.strictEqual(proxyHits, 1);
+
+          await assert.rejects(
+            () => fetchWithProxy('http://mock.invalid/ping', {}, { dataDir: proxyDataDir, noProxy: true }),
+            /.*/
+          );
+          assert.strictEqual(proxyHits, 1, 'noProxy 应绕开代理直连，不应命中 mock 代理');
+
+          clearProxyConfig({ dataDir: proxyDataDir });
+          await assert.rejects(
+            () => fetchWithProxy('http://mock.invalid/ping', {}, { dataDir: proxyDataDir }),
+            /.*/
+          );
+          assert.strictEqual(proxyHits, 1, 'clearProxyConfig 后应恢复直连，不应命中 mock 代理');
+        } finally {
+          if (mockProxy.closeAllConnections) mockProxy.closeAllConnections();
+          await new Promise((resolve) => mockProxy.close(resolve));
+        }
+      } finally {
+        if (prevEnv === undefined) delete process.env.MUSE_PROXY;
+        else process.env.MUSE_PROXY = prevEnv;
+      }
+    });
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

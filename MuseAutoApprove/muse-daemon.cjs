@@ -9,15 +9,15 @@
  *   - 断线自动重连；兼容旧版 --loop <ms> 启动参数（忽略轮询周期，平滑兼容旧 systemd 配置）。
  *
  * 用法:
- *   node MuseAutoApprove/muse-daemon.cjs                 # 常驻被动推送模式（默认 --always --fallback-once）
+ *   node MuseAutoApprove/muse-daemon.cjs                 # 常驻被动推送模式（默认 --always --fallback-once --delay 1000）
  *   node MuseAutoApprove/muse-daemon.cjs --once          # 单次拉取并批复当前待审批单后退出
  *   node MuseAutoApprove/muse-daemon.cjs --check         # 本地体检（不出网）
  *   node MuseAutoApprove/muse-daemon.cjs --smoke         # 真测一次密码自动登录链路后退出
- *   可选: --decision xxx / --scope xxx / --fallback-once / --no-fallback / --dry / --data-dir <dir> / --log-dir <dir>
+ *   可选: --decision xxx / --scope xxx / --delay <ms> / --proxy <url> / --no-proxy / --fallback-once / --no-fallback / --dry / --data-dir <dir> / --log-dir <dir>
  */
 const fs = require('fs');
 const core = require('../muse-core/index.cjs');
-const { PolicyWatcher } = require('./lib/policy.cjs');
+const { PolicyWatcher, MAX_DELAY_MS } = require('./lib/policy.cjs');
 const { extractPendingApprovals, decidePending, sweep } = require('./lib/approver.cjs');
 
 const LOCAL_TICK_MS = 2000;
@@ -33,8 +33,11 @@ function parseArgs(argv) {
     scope: 'destination_domain',
     fallbackOnce: true,
     dry: false,
+    delayMs: 1000,
     check: false,
     smoke: false,
+    proxy: '',
+    noProxy: false,
     dataDir: '',
     logDir: '',
   };
@@ -51,9 +54,26 @@ function parseArgs(argv) {
     } else if (v === '--decision') a.decision = argv[++i];
     else if (v === '--always') { a.decision = 'allow_always'; if (!a.scope) a.scope = 'destination_domain'; }
     else if (v === '--scope') a.scope = argv[++i];
+    else if (v === '--delay') {
+      const raw = argv[++i];
+      if (raw === undefined || !/^\d+$/.test(raw)) {
+        throw new Error(`--delay 需要 0~${MAX_DELAY_MS} 的非负整数（毫秒）`);
+      }
+      const n = parseInt(raw, 10);
+      if (n < 0 || n > MAX_DELAY_MS) throw new Error(`--delay 超出范围（0~${MAX_DELAY_MS} 毫秒）`);
+      a.delayMs = n;
+    }
     else if (v === '--fallback-once') a.fallbackOnce = true;
     else if (v === '--no-fallback') a.fallbackOnce = false;
     else if (v === '--dry') a.dry = true;
+    else if (v === '--no-proxy') a.noProxy = true;
+    else if (v === '--proxy') {
+      const raw = argv[++i];
+      if (!raw || raw.startsWith('--')) throw new Error('--proxy 需要指定代理地址（如 http://127.0.0.1:7890）');
+      a.proxy = core.normalizeProxyUrl(raw);
+    } else if (v.startsWith('--proxy=')) {
+      a.proxy = core.normalizeProxyUrl(v.slice('--proxy='.length));
+    }
     else if (v === '--data-dir') a.dataDir = argv[++i] || '';
     else if (v === '--log-dir') a.logDir = argv[++i] || '';
   }
@@ -84,6 +104,7 @@ function trimLog(file) {
   const dirOpts = {
     dataDir: opts.dataDir || undefined,
     logDir: opts.logDir || undefined,
+    ...(opts.noProxy ? { noProxy: true } : (opts.proxy ? { proxy: opts.proxy } : {})),
   };
   const paths = core.resolvePaths(dirOpts);
   core.ensureDir(paths.DATA_DIR);
@@ -155,10 +176,24 @@ function trimLog(file) {
     } catch (e) { credErr = e; }
     const st = core.sessionStatus(dirOpts);
     const srcMap = { env: '环境变量 MUSE_USER/MUSE_PASSWORD', file: paths.CRED_PATH, mixed: '环境变量+文件混合', argument: '命令行参数' };
+    const proxySrcMap = { file: '共享配置 ' + paths.PROXY_CONFIG_PATH, env: '环境变量 MUSE_PROXY', argument: '命令行参数', direct: '默认直连' };
+    let proxyInfo = null;
+    let proxyErr = null;
+    try { proxyInfo = core.resolveProxy(dirOpts); } catch (e) { proxyErr = e; }
+    let fileProxyInfo = null;
+    try { fileProxyInfo = core.readProxyConfig(dirOpts); } catch {}
     console.log('--- muse-daemon 体检（本地，不出网） ---');
     console.log('模式: 被动事件推送驱动（chat.subscribe -> approvals.snapshot，无高频轮询）');
     console.log('数据目录: ' + paths.DATA_DIR);
-    console.log('网络: ' + (core.PROXY ? '经代理 ' + core.PROXY : '直连（未设置 MUSE_PROXY）'));
+    if (proxyErr) {
+      console.log('网络: 异常（' + proxyErr.message + '）');
+    } else {
+      console.log('网络: ' + (proxyInfo.masked ? '经代理 ' + proxyInfo.masked : '直连') + ' (来源: ' + (proxySrcMap[proxyInfo.source] || proxyInfo.source) + ')');
+      const fileUrl = fileProxyInfo && fileProxyInfo.exists ? fileProxyInfo.url : null;
+      if ((proxyInfo.source === 'env' || proxyInfo.source === 'argument') && proxyInfo.url !== fileUrl) {
+        console.log('提示: 当前代理未写入共享 ' + paths.PROXY_CONFIG_PATH + '，若与 MuseClient 网络出口不一致可能触发风控；建议改用 proxy.json 统一设置。');
+      }
+    }
     if (credInfo) console.log('凭据: OK (' + credInfo.email + '，来源: ' + (srcMap[credInfo.source] || credInfo.source) + ')');
     else console.log('凭据: 缺失 (' + (credErr && credErr.code === 'NO_CREDENTIALS' ? '无密码凭据；若用邮箱 OTP 登录可忽略' : credErr.message) + ')');
     console.log('会话: ' + (!st.cookieFile ? '无 cookies.json（需要登录）'
@@ -168,8 +203,8 @@ function trimLog(file) {
     const pw = new PolicyWatcher(opts, paths.POLICY_PATH);
     const pr = pw.reloadIfNeeded();
     console.log('策略: ' + (pr.error ? 'policy.json 解析异常（' + pr.error + '）'
-      : `decision=${pr.policy.decision} scope=${pr.policy.scope} fallbackOnce=${pr.policy.fallbackOnce} dry=${pr.policy.dry} paused=${pr.policy.paused} (来源: ${pr.source === 'file' ? paths.POLICY_PATH : '启动参数'})`));
-    const ok = !!credInfo || (st.session && !st.expired);
+      : `decision=${pr.policy.decision} scope=${pr.policy.scope} delayMs=${pr.policy.delayMs} fallbackOnce=${pr.policy.fallbackOnce} dry=${pr.policy.dry} paused=${pr.policy.paused} (来源: ${pr.source === 'file' ? paths.POLICY_PATH : '启动参数'})`));
+    const ok = !proxyErr && (!!credInfo || (st.session && !st.expired));
     console.log('结论: ' + (ok
       ? '可以启动（node MuseAutoApprove/muse-daemon.cjs）' + (!credInfo ? ' —— 当前以会话 cookie 模式运行' : '')
       : '无法启动 —— 请配置密码凭据，或运行 node muse-core/lib/auth.cjs --otp-start --email <邮箱> 登录'));
@@ -234,18 +269,34 @@ function trimLog(file) {
   let activeOpts = { ...opts, ...initPolicy.policy };
   if (initPolicy.error) log({ event: 'policy_reload_error', error: initPolicy.error }, true);
 
+  let initProxy;
+  try {
+    initProxy = core.resolveProxy(dirOpts);
+  } catch (e) {
+    log({ event: 'proxy_config_error', error: e.message }, true);
+    console.error('代理配置异常:', e.message);
+    process.exit(1);
+  }
+  let initFileProxy = null;
+  try { initFileProxy = core.readProxyConfig(dirOpts); } catch {}
+  const initFileUrl = initFileProxy && initFileProxy.exists ? initFileProxy.url : null;
+  const proxyDiverged = (initProxy.source === 'env' || initProxy.source === 'argument') && initProxy.url !== initFileUrl;
+
   log({
     event: 'daemon_start',
     mode: opts.mode,
     legacyLoopIgnored: opts.legacyLoopArg,
     decision: activeOpts.decision,
     scope: activeOpts.scope,
+    delayMs: activeOpts.delayMs,
     fallbackOnce: activeOpts.fallbackOnce,
     dry: activeOpts.dry,
     paused: activeOpts.paused,
     policySource: initPolicy.source,
     pid: process.pid,
-    proxy: core.PROXY || 'direct',
+    proxy: initProxy.masked || 'direct',
+    proxySource: initProxy.source,
+    ...(proxyDiverged ? { proxyWarning: `当前 ${initProxy.source} 代理与共享 ${paths.PROXY_CONFIG_PATH} 不一致，注意与 MuseClient 保持同出口防风控` } : {}),
     dataDir: paths.DATA_DIR,
   });
 
@@ -277,17 +328,21 @@ function trimLog(file) {
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
 
-  async function runPushSession(conn) {
+  async function runPushSession(conn, connectedProxyUrl) {
+    let latestPendingIds = new Set();
+    const shouldSkip = (id) => stopped || activeOpts.paused || !latestPendingIds.has(id);
+
     const sub = conn.openStream('chat.subscribe', {}, (evt) => {
       const name = evt && (evt.event || evt.type);
       if (name !== 'approvals.snapshot') return;
       const pending = extractPendingApprovals(evt.payload || evt);
+      latestPendingIds = new Set(pending.map(p => p.approval_id).filter(Boolean));
       if (pending.length === 0) return;
       if (activeOpts.paused) {
         log({ event: 'paused_skip', count: pending.length, ids: pending.map(p => p.approval_id) }, true);
         return;
       }
-      decidePending(conn, pending, activeOpts, log, inFlight).catch((e) => {
+      decidePending(conn, pending, activeOpts, log, inFlight, shouldSkip).catch((e) => {
         log({ event: 'push_decide_error', error: e.message }, true);
       });
     }, { ackOnResponseMeta: true });
@@ -318,6 +373,7 @@ function trimLog(file) {
           source: pRes.source,
           decision: activeOpts.decision,
           scope: activeOpts.scope,
+          delayMs: activeOpts.delayMs,
           fallbackOnce: activeOpts.fallbackOnce,
           dry: activeOpts.dry,
           paused: activeOpts.paused,
@@ -326,6 +382,23 @@ function trimLog(file) {
         if (prevPaused && !activeOpts.paused) {
           sweep(conn, activeOpts, log, inFlight).catch(e => log({ event: 'resume_sweep_error', error: e.message }));
         }
+      }
+
+      // 共享代理热检测（<= 2 秒感知 data/proxy.json 变更并自动重连切换出口；损坏时不崩不泄漏）
+      try {
+        const nextProxy = core.resolveProxy(dirOpts);
+        if (nextProxy.url !== connectedProxyUrl) {
+          log({
+            event: 'proxy_reloaded',
+            from: core.maskProxyUrl(connectedProxyUrl) || 'direct',
+            to: nextProxy.masked || 'direct',
+            source: nextProxy.source,
+          }, true);
+          sub.stop();
+          return;
+        }
+      } catch (e) {
+        log({ event: 'proxy_reload_error', error: e.message }, true);
       }
 
       if (Date.now() - lastTrim > LOG_TRIM_MS) {
@@ -374,12 +447,13 @@ function trimLog(file) {
   while (!stopped) {
     if (fs.existsSync(paths.DAEMON_STOP_PATH)) { log({ event: 'stop_file' }); break; }
     try {
+      const targetProxy = core.resolveProxy(dirOpts);
       const conn = await connectWithHeal();
       activeConn = conn;
       lastTouch = Date.now();
-      log({ event: firstConnect ? 'connected' : 'reconnected', pid: process.pid, vmId: conn.vm.vmId });
+      log({ event: firstConnect ? 'connected' : 'reconnected', pid: process.pid, vmId: conn.vm.vmId, proxy: targetProxy.masked || 'direct' });
       firstConnect = false;
-      await runPushSession(conn);
+      await runPushSession(conn, targetProxy.url);
     } catch (e) {
       if (e && e.code === 'NO_CREDENTIALS') throw e;
       blockedExit(e);

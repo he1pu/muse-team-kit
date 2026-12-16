@@ -53,14 +53,15 @@ function parseMethodsArg(posArgs, jsonFlag) {
 }
 
 function printHelp() {
-  console.log(`MuseClient CLI — 无浏览器操控 muse.ai（输出均为 JSON，支持 --data-dir <目录> 多账号隔离）
+  console.log(`MuseClient CLI — 无浏览器操控 muse.ai（输出均为 JSON，支持 --data-dir <目录> 多账号隔离 与 --proxy <url> | --no-proxy）
 
-认证与注册 / 额度 / 邀请:
+认证与注册 / 额度 / 邀请 / 网络代理:
   auth status
   auth otp-start --email <邮箱>
   auth otp-finish (--code <6位码> | --code-stdin) [--account-id <id>] [--name "First Last" --birthday YYYY-MM-DD]
   auth register-complete --name "First Last" --birthday YYYY-MM-DD   (也可拆传 --first-name 与 --last-name)
   auth login [--email <邮箱>]
+  proxy get | set <url> | clear             (写入共享 data/proxy.json，与 MuseAutoApprove 统一出口防风控)
   quota [--raw]
   invite status [--raw] | create | redeem <推荐码> [--raw]
   vm health | wake | model
@@ -123,12 +124,75 @@ async function runCommand(argv) {
   const connOpts = {};
   if (flags['data-dir']) connOpts.dataDir = String(flags['data-dir']);
   if (flags['vm-id']) connOpts.vmId = String(flags['vm-id']);
+  if (flags.proxy === true || flags.proxy === '') {
+    throw new Error('--proxy 需要指定代理地址（如 http://127.0.0.1:7890）');
+  }
+  if (flags['no-proxy']) connOpts.noProxy = true;
+  else if (typeof flags.proxy === 'string') connOpts.proxy = flags.proxy.trim();
 
   // ---- 不需要 WebSocket 的本地/HTTP 命令 ----
+  if (group === 'proxy') {
+    if (!action || action === 'get' || action === 'status') {
+      const eff = core.resolveProxy(connOpts);
+      const fileCfg = core.readProxyConfig(connOpts);
+      const rawEnv = (process.env.MUSE_PROXY || '').trim();
+      return {
+        proxy: eff.masked || 'direct',
+        source: eff.source,
+        config_path: eff.configPath,
+        file_proxy: fileCfg.masked || null,
+        env_proxy: rawEnv ? (/^(direct|none)$/i.test(rawEnv) ? 'direct' : core.maskProxyUrl(core.normalizeProxyUrl(rawEnv))) : null,
+        shared_with_auto_approve: true,
+      };
+    }
+    if (action === 'set') {
+      const url = typeof flags.url === 'string' ? flags.url : rest[0];
+      if (!url || typeof url !== 'string') throw new Error('请指定代理地址（如: proxy set http://127.0.0.1:7890）');
+      const saved = core.setProxyConfig(url, connOpts);
+      const eff = core.resolveProxy(connOpts);
+      const out = {
+        ok: true,
+        config_path: saved.path,
+        file_proxy: saved.masked,
+        effective_proxy: eff.masked || 'direct',
+        effective_source: eff.source,
+        shared_with_auto_approve: true,
+        note: '已写入账号共享 proxy.json；同一 data 目录下的 MuseClient 与 MuseAutoApprove（<=2秒自动重连）将统一走该代理',
+      };
+      if (eff.source === 'env') {
+        out.warning = `当前环境变量 MUSE_PROXY 正在覆盖共享配置文件 (${saved.path})`;
+      }
+      return out;
+    }
+    if (action === 'clear' || action === 'off' || action === 'direct') {
+      const cleared = core.clearProxyConfig(connOpts);
+      const eff = core.resolveProxy(connOpts);
+      const out = {
+        ok: true,
+        removed: cleared.removed,
+        config_path: cleared.path,
+        effective_proxy: eff.masked || 'direct',
+        effective_source: eff.source,
+        shared_with_auto_approve: true,
+      };
+      if (eff.source === 'env') {
+        out.warning = '已清除共享配置，但当前环境变量 MUSE_PROXY 仍生效';
+      }
+      return out;
+    }
+    throw new Error('未知 proxy 子命令: ' + action + '（支持 get / set <url> / clear）');
+  }
+
   if (group === 'auth') {
     if (action === 'status') {
       const st = core.sessionStatus(connOpts);
-      return { ...st, summary: st.session && !st.expired ? core.daysText(st) : 'no active session' };
+      const px = core.resolveProxy(connOpts);
+      return {
+        ...st,
+        proxy: px.masked || 'direct',
+        proxy_source: px.source,
+        summary: st.session && !st.expired ? core.daysText(st) : 'no active session',
+      };
     }
     if (action === 'otp-start') {
       return await core.startOtpLogin({ ...connOpts, email: flags.email, region: flags.region });

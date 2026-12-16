@@ -1,7 +1,7 @@
 # MuseClient（muse.ai 无浏览器聊天与设置客户端）
 
 > 基于公共底座 [`../muse-core/`](../muse-core/) 构建，走 `muse.ai` 官方 Noise-XX 加密 WebSocket RPC 与站内 REST/tRPC 接口，彻底替代笨重的浏览器操作。
-> 可**仅配 `muse-core/` 单独部署**，也可与 `MuseAutoApprove/` **联合部署并共享同一份 `data/cookies.json` 登录会话**。
+> 可**仅配 `muse-core/` 单独部署**，也可与 `MuseAutoApprove/` **联合部署并共享同一份 `data/cookies.json` 登录会话与 `data/proxy.json` 网络代理**（防止同一账号双端网络出口不同引发风控）。
 
 ## 安装与自测
 
@@ -27,12 +27,16 @@ node MuseClient/muse-cli.cjs auth login
 ```
 
 多账号隔离时给任意命令加上 `--data-dir /path/to/account-b`（或设置环境变量 `MUSE_DATA_DIR`）。
+配置统一网络代理（与同目录 `MuseAutoApprove` 共享出口）可使用 `proxy set http://127.0.0.1:7890`（或单次传 `--proxy <url>` / `--no-proxy` / `MUSE_PROXY`）。
 
 ## 常用命令速查（全部输出紧凑 JSON）
 
 ```bash
-# 认证、额度与 VM
+# 认证、代理、额度与 VM
 node MuseClient/muse-cli.cjs auth status
+node MuseClient/muse-cli.cjs proxy get
+node MuseClient/muse-cli.cjs proxy set http://127.0.0.1:7890   # 写入共享 data/proxy.json，与自动审批统一出口
+node MuseClient/muse-cli.cjs proxy clear                        # 清除共享代理，恢复直连
 node MuseClient/muse-cli.cjs quota                 # 查询免费额度（周限额/重置时间）与额外使用额度余量
 node MuseClient/muse-cli.cjs invite status         # 查询当前账号邀请码与剩余可用次数
 node MuseClient/muse-cli.cjs vm health

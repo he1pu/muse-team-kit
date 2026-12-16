@@ -11,7 +11,7 @@
 const fs = require('fs');
 const crypto = require('crypto');
 const { webcrypto, randomBytes } = crypto;
-const { installProxy, UA } = require('./proxy.cjs');
+const { fetchWithProxy, normalizeProxyUrl, UA } = require('./proxy.cjs');
 const { resolvePaths, writeSecretJson } = require('./paths.cjs');
 
 let sodi = null;
@@ -130,8 +130,7 @@ async function buildBlob(password, pk, keyId, ts) {
   return `#PWD_BROWSER:5:${ts}:${Buffer.from(h).toString('base64')}`;
 }
 
-function createAuthHttpClient(initialJarEntries = [], waterfallId = crypto.randomUUID()) {
-  installProxy();
+function createAuthHttpClient(initialJarEntries = [], waterfallId = crypto.randomUUID(), opts = {}) {
   const jar = new Map(initialJarEntries);
   const jarHeader = () => [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
   const jarUpdate = (sets) => {
@@ -150,7 +149,7 @@ function createAuthHttpClient(initialJarEntries = [], waterfallId = crypto.rando
     let lastErr;
     for (let i = 1; i <= 6; i++) {
       try {
-        res = await fetch('https://muse.ai' + p, {
+        res = await fetchWithProxy('https://muse.ai' + p, {
           method: 'POST',
           redirect: 'manual',
           headers: {
@@ -219,8 +218,8 @@ function saveHatchSess(sess, opts = {}) {
   return paths.COOKIE_PATH;
 }
 
-async function beginOtpFlow(email, region, log = () => {}) {
-  const client = createAuthHttpClient();
+async function beginOtpFlow(email, region, log = () => {}, opts = {}) {
+  const client = createAuthHttpClient([], crypto.randomUUID(), opts);
 
   let r = await client.call('/api/auth/native/restart', {});
   if (r.status !== 201) throw new Error(`restart ${r.status}: ${JSON.stringify(r.json ?? r.text).slice(0, 200)}`);
@@ -255,7 +254,7 @@ function finalizeSession(sess, json, source, opts = {}) {
 async function login(opts = {}) {
   const cred = resolveCredentials(opts);
   const log = opts.log || (() => {});
-  const { client, csrf, pe } = await beginOtpFlow(cred.email, opts.region, log);
+  const { client, csrf, pe } = await beginOtpFlow(cred.email, opts.region, log, opts);
   if (!pe || !pe.public_key || pe.key_id == null) throw new Error('restart missing password_encryption');
 
   const ts = Math.floor(Date.now() / 1000);
@@ -298,7 +297,7 @@ async function startOtpLogin(opts = {}) {
   const paths = resolvePaths(opts);
   const email = resolveOtpEmail(opts);
   const log = opts.log || (() => {});
-  const { client, csrf, pe, tosContentVersion, sendOtpJson } = await beginOtpFlow(email, opts.region, log);
+  const { client, csrf, pe, tosContentVersion, sendOtpJson } = await beginOtpFlow(email, opts.region, log, opts);
   const state = {
     email,
     csrf,
@@ -374,7 +373,7 @@ async function submitRegisterCompletion(client, csrf, st, opts = {}) {
 async function finishOtpLogin(opts = {}) {
   const log = opts.log || (() => {});
   const { st, otpStatePath } = loadOtpState(opts);
-  const client = createAuthHttpClient(st.jar, st.waterfallId || crypto.randomUUID());
+  const client = createAuthHttpClient(st.jar, st.waterfallId || crypto.randomUUID(), opts);
   const rememberDevice = opts.rememberDevice !== false;
   const accountId = opts.accountId || '';
 
@@ -482,6 +481,8 @@ function parseCliArgs(argv) {
     accountId: '',
     region: '',
     dataDir: '',
+    proxy: '',
+    noProxy: false,
     name: '',
     firstName: '',
     lastName: '',
@@ -499,6 +500,14 @@ function parseCliArgs(argv) {
     else if (v === '--account-id') a.accountId = argv[++i] || '';
     else if (v === '--region') a.region = argv[++i] || '';
     else if (v === '--data-dir') a.dataDir = argv[++i] || '';
+    else if (v === '--no-proxy') a.noProxy = true;
+    else if (v === '--proxy') {
+      const val = argv[++i];
+      if (!val || val.startsWith('--')) throw new Error('--proxy 需要指定代理地址（如 http://127.0.0.1:7890）');
+      a.proxy = normalizeProxyUrl(val);
+    } else if (v.startsWith('--proxy=')) {
+      a.proxy = normalizeProxyUrl(v.slice('--proxy='.length));
+    }
     else if (v === '--name') a.name = argv[++i] || '';
     else if (v === '--first-name') a.firstName = argv[++i] || '';
     else if (v === '--last-name') a.lastName = argv[++i] || '';
@@ -525,7 +534,10 @@ module.exports = {
 if (require.main === module) {
   (async () => {
     const a = parseCliArgs(process.argv.slice(2));
-    const dirOpts = a.dataDir ? { dataDir: a.dataDir } : {};
+    const dirOpts = {};
+    if (a.dataDir) dirOpts.dataDir = a.dataDir;
+    if (a.noProxy) dirOpts.noProxy = true;
+    else if (a.proxy) dirOpts.proxy = a.proxy;
     if (a.mode === 'status') {
       const st = sessionStatus(dirOpts);
       console.log(JSON.stringify({ ...st, summary: st.session && !st.expired ? daysText(st) : 'no active session' }, null, 2));

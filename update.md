@@ -91,9 +91,46 @@ pgrep -fa "[m]use-daemon.cjs" || true
 systemctl is-active muse-auto-approve 2>/dev/null || true
 ```
 
-### 步骤 2：优雅停止正在运行的守护进程（若仅装了 `MuseClient` 可跳过）
+### 步骤 2：暂存旧代理配置并优雅停止守护进程（若仅装了 `MuseClient` 可跳过停进程）
 
 ```bash
+# 先探测并暂存旧版部署中的代理配置（systemd / 进程参数 / 当前环境），防止稍后重写 service 时丢失代理
+LEGACY_PROXY="$(node -e '
+const fs = require("fs");
+const svcFile = process.env.MUSE_SVC_FILE || "/etc/systemd/system/muse-auto-approve.service";
+const psArgs = process.argv[1] || "";
+const isSet = v => v && !/^(direct|none)$/i.test(String(v).trim());
+function extractFromCmd(s) {
+  let m = /(?:^|\s)--proxy=(?:"([^"]*)"|'\''([^'\'']*)'\''|([^\s"'\'']+))/.exec(s);
+  const v1 = m && (m[1] ?? m[2] ?? m[3]);
+  if (isSet(v1)) return v1.trim();
+  m = /(?:^|\s)--proxy\s+(?:"([^"]*)"|'\''([^'\'']*)'\''|([^\s"'\'']+))/.exec(s);
+  const v2 = m && (m[1] ?? m[2] ?? m[3]);
+  if (v2 && !v2.startsWith("--") && isSet(v2)) return v2.trim();
+  return "";
+}
+let found = "";
+if (fs.existsSync(svcFile)) {
+  const txt = fs.readFileSync(svcFile, "utf8");
+  for (const line of txt.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (/^Environment=/.test(trimmed)) {
+      const m = /MUSE_PROXY=(?:"([^"]*)"|'\''([^'\'']*)'\''|([^\s"'\'']+))/.exec(trimmed);
+      const val = m && (m[1] ?? m[2] ?? m[3]);
+      if (isSet(val)) { found = val.trim(); break; }
+    }
+    if (/^ExecStart=/.test(trimmed)) {
+      const val = extractFromCmd(trimmed);
+      if (val) { found = val; break; }
+    }
+  }
+}
+if (!found) found = extractFromCmd(psArgs);
+if (!found && isSet(process.env.MUSE_PROXY)) found = process.env.MUSE_PROXY.trim();
+if (found) process.stdout.write(found);
+' "$(ps -eo args= 2>/dev/null | grep '[m]use-daemon\.cjs' || true)")"
+[ -n "$LEGACY_PROXY" ] && echo "LEGACY_PROXY_DETECTED=yes" || echo "LEGACY_PROXY_DETECTED=no"
+
 HAD_DAEMON=0
 if pgrep -fa "[m]use-daemon.cjs" >/dev/null 2>&1 || systemctl is-active -q muse-auto-approve 2>/dev/null; then
   HAD_DAEMON=1
@@ -122,7 +159,7 @@ mkdir -p "$REPO/data" "$REPO/log"
 chmod 700 "$REPO/data" "$REPO/log"
 
 if [ -d "$REPO/MuseAutoApprove/data" ]; then
-  for f in cookies.json credentials.json muse-config.json policy.json token-last.json LOGIN_BLOCKED login-attempts.json; do
+  for f in cookies.json credentials.json muse-config.json policy.json proxy.json token-last.json LOGIN_BLOCKED login-attempts.json; do
     if [ -f "$REPO/MuseAutoApprove/data/$f" ] && [ ! -f "$REPO/data/$f" ]; then
       cp -p "$REPO/MuseAutoApprove/data/$f" "$REPO/data/$f"
       chmod 600 "$REPO/data/$f"
@@ -147,18 +184,29 @@ npm --prefix "$REPO/muse-core" test
 [ -d "$REPO/MuseClient" ] && npm --prefix "$REPO/MuseClient" test
 ```
 
-### 步骤 5：重启新版 `MuseAutoApprove`（仅在原先运行或已安装自动审批时执行）
+### 步骤 5：迁移旧代理、体检并重启新版 `MuseAutoApprove`（仅在原先运行或已安装自动审批时执行）
 
-先清除停止标记并做本地体检：
+先将旧代理迁入共享 `data/proxy.json`（若有），再清除停止标记并做本地体检：
 
 ```bash
 cd "$REPO"
+if [ -n "${LEGACY_PROXY:-}" ]; then
+  if [ ! -f "$REPO/data/proxy.json" ]; then
+    node "$REPO/muse-core/lib/proxy.cjs" set "$LEGACY_PROXY"
+  else
+    echo "NOTE: 检测到旧代理配置且 data/proxy.json 已存在，请确认以下生效配置并与用户核对保留哪一个后再重写 systemd："
+    node "$REPO/muse-core/lib/proxy.cjs" get
+  fi
+fi
+# 解除当前 shell 中可能压住共享 data/proxy.json 热插拔的 MUSE_PROXY 覆盖
+unset MUSE_PROXY
+
 rm -f "$REPO/data/muse-daemon.stop"
 node MuseAutoApprove/muse-daemon.cjs --check
 # 期望输出「模式: 被动事件推送驱动」且「结论: 可以启动」（退出码 0）
 ```
 
-* **若原环境使用 `systemd`**：更新 `/etc/systemd/system/muse-auto-approve.service`（新版为被动事件推送驱动，不再需要 `--loop 10000`；注：即使旧配置仍带 `--loop 10000` 也会被新版向后兼容地静默忽略，不会报错）：
+* **若原环境使用 `systemd`**：更新 `/etc/systemd/system/muse-auto-approve.service`（新版为被动事件推送驱动，不再需要 `--loop 10000`；原 `Environment=MUSE_PROXY=...` 已迁入共享 `data/proxy.json`，新 unit 不再硬编码 `MUSE_PROXY`，升级后 `MuseAutoApprove` 与 `MuseClient` 统一走 `data/proxy.json` 且支持 ≤ 2 秒热插拔）：
   ```bash
   NODE_BIN="$(command -v node)"
   NODE_DIR="$(dirname "$NODE_BIN")"
@@ -210,6 +258,9 @@ fi
 * **仅 `v1_to_v2` 迁移收尾提示**：确认新版已正常运行后，可向用户确认安全清理旧目录残留（仅限已被新架构取代的旧副本）：
   - `MuseAutoApprove/node_modules/`（依赖已统一迁到 `muse-core/node_modules/`）
   - `MuseAutoApprove/data/` 与 `MuseAutoApprove/log/`（确认 `$REPO/data/` 已迁齐且新版跑通后再删）
+* **升级验收完成后对用户说（自动汇报当前状态与可调项）**：验收通过后，用简洁的大白话向用户总结当前生效的运行状态（不用术语），并告知修改方式：
+  - 说明已升级到事件推送驱动（无任务时不主动轮询，省资源），当前自动审批延时默认 `1 秒（1000ms）`（可调 `0~60000ms`），以及当前启用的审批策略、网络代理/直连方式、登录会话是否复用成功和后台托管方式；
+  - 结尾明确告诉用户：**“如果以上策略、延时秒数、代理或启停方式有任何想调的，直接用自然语言告诉我怎么改就行，不用自己改配置或敲命令。”**
 
 ---
 
@@ -220,8 +271,9 @@ fi
 | 安装/更新依赖 | `cd MuseAutoApprove && npm install` | `npm --prefix muse-core install` | 依赖统一收口至 `muse-core/` |
 | 邮箱 OTP 发码 | `node MuseAutoApprove/work/login-lib.cjs --otp-start ...` | `node muse-core/lib/auth.cjs --otp-start ...`（或 `MuseClient/muse-cli.cjs auth otp-start`） | 会话统一落盘至 `data/cookies.json` |
 | 邮箱 OTP 填码 | `node MuseAutoApprove/work/login-lib.cjs --otp-finish --code-stdin` | `node muse-core/lib/auth.cjs --otp-finish --code-stdin` | 同上 |
-| 启动自动审批 | `node MuseAutoApprove/muse-daemon.cjs --loop 10000 ...` | `node MuseAutoApprove/muse-daemon.cjs --always --fallback-once` | **v2.1 已改为被动事件推送驱动（零高频轮询）；旧 `--loop <ms>` 参数仍向后兼容、静默忽略不报错** |
-| 热切策略 | `node MuseAutoApprove/work/policy.cjs set ...` | `node MuseAutoApprove/lib/policy.cjs set ...` | 生效速度由 ≤10 秒提升至 ≤2 秒 |
+| 账号共享代理 | 仅支持环境变量 `MUSE_PROXY` | `node MuseClient/muse-cli.cjs proxy set <url>`（或 `node muse-core/lib/proxy.cjs set <url>`） | 写入 `data/proxy.json`，`MuseClient` 与 `MuseAutoApprove` 统一出口防风控；按 `update.md` 升级时自动把旧 `systemd` / 参数代理迁入 `data/proxy.json` 并解除环境变量硬编码，同时仍兼容 `MUSE_PROXY` 与 `--proxy`/`--no-proxy` |
+| 启动自动审批 | `node MuseAutoApprove/muse-daemon.cjs --loop 10000 ...` | `node MuseAutoApprove/muse-daemon.cjs --always --fallback-once` | **v2.1 已改为被动事件推送驱动（零高频轮询，默认审批延时 `1000` 毫秒，支持 `--delay <ms>`）；旧 `--loop <ms>` 参数仍向后兼容、静默忽略不报错** |
+| 热切策略 | `node MuseAutoApprove/work/policy.cjs set ...` | `node MuseAutoApprove/lib/policy.cjs set ...` | 生效速度由 ≤10 秒提升至 ≤2 秒；新增 `--delay <ms>` 热调整审批延时（0~60000ms） |
 | 手动查审批 | `node MuseAutoApprove/work/muse-rpc.cjs list` | `node MuseClient/muse-cli.cjs approval list` | 需同时部署 `MuseClient/` |
 | 优雅停止 | `touch MuseAutoApprove/data/muse-daemon.stop` | `touch data/muse-daemon.stop` | ≤2 秒退出 |
 | 解除熔断 | `rm -f MuseAutoApprove/data/LOGIN_BLOCKED ...` | `rm -f data/LOGIN_BLOCKED data/login-attempts.json` | 路径迁至根目录 `data/` |

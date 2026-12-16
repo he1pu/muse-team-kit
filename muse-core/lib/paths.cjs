@@ -30,6 +30,7 @@ function resolvePaths(opts = {}) {
     VM_CONFIG_PATH: path.join(dataDir, 'muse-config.json'),
     TOKEN_PATH: path.join(dataDir, 'token-last.json'),
     POLICY_PATH: path.join(dataDir, 'policy.json'),
+    PROXY_CONFIG_PATH: path.join(dataDir, 'proxy.json'),
     LOGIN_BLOCKED_PATH: path.join(dataDir, 'LOGIN_BLOCKED'),
     LOGIN_ATTEMPTS_PATH: path.join(dataDir, 'login-attempts.json'),
     DAEMON_PID_PATH: path.join(dataDir, 'muse-daemon.pid'),

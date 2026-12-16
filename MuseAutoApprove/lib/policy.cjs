@@ -6,6 +6,7 @@
  *   node MuseAutoApprove/lib/policy.cjs show [--data-dir <dir>]
  *   node MuseAutoApprove/lib/policy.cjs set [--decision allow_once|allow_session|allow_always]
  *                                           [--scope destination_domain|entity]
+ *                                           [--delay <ms>]
  *                                           [--fallback-once|--no-fallback]
  *                                           [--dry|--no-dry] [--paused|--resume]
  *                                           [--data-dir <dir>]
@@ -16,7 +17,8 @@ const { resolvePaths, writeSecretJson } = require('../../muse-core/lib/paths.cjs
 
 const ALLOWED_DECISIONS = new Set(['allow_once', 'allow_session', 'allow_always']);
 const ALLOWED_SCOPES = new Set(['destination_domain', 'entity']);
-const ALLOWED_KEYS = new Set(['decision', 'scope', 'fallbackOnce', 'dry', 'paused', 'updatedAt']);
+const ALLOWED_KEYS = new Set(['decision', 'scope', 'fallbackOnce', 'dry', 'paused', 'delayMs', 'updatedAt']);
+const MAX_DELAY_MS = 60000;
 
 const DEFAULT_POLICY = {
   decision: 'allow_always',
@@ -24,7 +26,12 @@ const DEFAULT_POLICY = {
   fallbackOnce: true,
   dry: false,
   paused: false,
+  delayMs: 1000,
 };
+
+function isValidDelayMs(v) {
+  return typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= MAX_DELAY_MS;
+}
 
 function normalizeBase(baseOpts = {}) {
   return {
@@ -33,6 +40,7 @@ function normalizeBase(baseOpts = {}) {
     fallbackOnce: baseOpts.fallbackOnce !== undefined ? Boolean(baseOpts.fallbackOnce) : DEFAULT_POLICY.fallbackOnce,
     dry: Boolean(baseOpts.dry),
     paused: Boolean(baseOpts.paused),
+    delayMs: isValidDelayMs(baseOpts.delayMs) ? baseOpts.delayMs : DEFAULT_POLICY.delayMs,
   };
 }
 
@@ -63,6 +71,12 @@ function validatePolicy(raw, baseOpts = {}) {
       out[bk] = raw[bk];
     }
   }
+  if (raw.delayMs !== undefined) {
+    if (!isValidDelayMs(raw.delayMs)) {
+      throw new Error(`字段 delayMs 必须是 0~${MAX_DELAY_MS} 的整数（毫秒）`);
+    }
+    out.delayMs = raw.delayMs;
+  }
   return out;
 }
 
@@ -71,7 +85,8 @@ function policyEquals(a, b) {
     a.scope === b.scope &&
     Boolean(a.fallbackOnce) === Boolean(b.fallbackOnce) &&
     Boolean(a.dry) === Boolean(b.dry) &&
-    Boolean(a.paused) === Boolean(b.paused);
+    Boolean(a.paused) === Boolean(b.paused) &&
+    Number(a.delayMs) === Number(b.delayMs);
 }
 
 class PolicyWatcher {
@@ -174,6 +189,13 @@ function parseSetArgs(argv) {
     else if (v === '--no-dry') patch.dry = false;
     else if (v === '--paused' || v === '--pause') patch.paused = true;
     else if (v === '--resume' || v === '--no-paused') patch.paused = false;
+    else if (v === '--delay') {
+      const raw = argv[++i];
+      if (raw === undefined || !/^\d+$/.test(raw)) {
+        throw new Error(`--delay 需要 0~${MAX_DELAY_MS} 的非负整数（毫秒）`);
+      }
+      patch.delayMs = parseInt(raw, 10);
+    }
     else if (v === '--data-dir') dataDir = argv[++i] || '';
     else throw new Error(`未知参数: ${v}`);
   }
@@ -191,7 +213,9 @@ function extractDataDir(argv) {
 module.exports = {
   ALLOWED_DECISIONS,
   ALLOWED_SCOPES,
+  MAX_DELAY_MS,
   DEFAULT_POLICY,
+  isValidDelayMs,
   validatePolicy,
   PolicyWatcher,
   readPolicyFile,
@@ -224,7 +248,7 @@ if (require.main === module) {
       process.exit(0);
     }
     console.log('usage: node MuseAutoApprove/lib/policy.cjs <show|set|clear> [options]');
-    console.log('  set options: --decision allow_once|allow_session|allow_always --always --once --scope destination_domain|entity --fallback-once|--no-fallback --dry|--no-dry --paused|--resume [--data-dir <dir>]');
+    console.log('  set options: --decision allow_once|allow_session|allow_always --always --once --scope destination_domain|entity --delay <ms> --fallback-once|--no-fallback --dry|--no-dry --paused|--resume [--data-dir <dir>]');
     process.exit(cmd ? 1 : 0);
   } catch (e) {
     console.error('POLICY ERR:', e.message);

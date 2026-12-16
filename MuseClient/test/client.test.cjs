@@ -4,6 +4,7 @@
  */
 const assert = require('assert');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 
@@ -213,6 +214,39 @@ async function stepAsync(name, fn) {
 
     assert.strictEqual(sdk.invite.normalizeInviteCode(' abc123 '), 'ABC123');
     assert.throws(() => sdk.invite.normalizeInviteCode('bad!'), /推荐码格式无效/);
+  });
+
+  await stepAsync('CLI proxy set/get/clear 与 auth status 代理状态共享及参数校验', async () => {
+    const { runCommand } = require('../muse-cli.cjs');
+    const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'muse-client-proxy-'));
+    const prevEnv = process.env.MUSE_PROXY;
+    delete process.env.MUSE_PROXY;
+    try {
+      const setRes = await runCommand(['proxy', 'set', 'http://u:pw@127.0.0.1:7890', '--data-dir', tmpDataDir]);
+      assert.strictEqual(setRes.ok, true);
+      assert.strictEqual(setRes.file_proxy, 'http://u:***@127.0.0.1:7890');
+      assert.strictEqual(setRes.effective_source, 'file');
+      assert.strictEqual(setRes.shared_with_auto_approve, true);
+
+      const getRes = await runCommand(['proxy', 'get', '--data-dir', tmpDataDir]);
+      assert.strictEqual(getRes.proxy, 'http://u:***@127.0.0.1:7890');
+      assert.strictEqual(getRes.source, 'file');
+
+      const authRes = await runCommand(['auth', 'status', '--data-dir', tmpDataDir]);
+      assert.strictEqual(authRes.proxy, 'http://u:***@127.0.0.1:7890');
+      assert.strictEqual(authRes.proxy_source, 'file');
+
+      const clearRes = await runCommand(['proxy', 'clear', '--data-dir', tmpDataDir]);
+      assert.strictEqual(clearRes.ok, true);
+      assert.strictEqual(clearRes.removed, true);
+      assert.strictEqual(clearRes.effective_proxy, 'direct');
+
+      await assert.rejects(() => runCommand(['auth', 'status', '--proxy']), /--proxy 需要指定代理地址/);
+    } finally {
+      if (prevEnv === undefined) delete process.env.MUSE_PROXY;
+      else process.env.MUSE_PROXY = prevEnv;
+      fs.rmSync(tmpDataDir, { recursive: true, force: true });
+    }
   });
 
   const failed = results.filter(x => !x.ok);
