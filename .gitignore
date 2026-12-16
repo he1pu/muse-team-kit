@@ -8,9 +8,13 @@
 node_modules/
 npm-debug.log*
 
-# MuseAutoApprove 持久化敏感数据与日志（仅保留示例模板）
+# 共享持久化敏感数据与日志（仅保留示例模板）
+data/*
+!data/credentials.json.example
+log/
+
+# 兼容旧版目录残留（防升级前误提交）
 MuseAutoApprove/data/*
-!MuseAutoApprove/data/credentials.json.example
 MuseAutoApprove/log/
 
 # agent-deploy.md 运行期隔离目录与临时凭据产物

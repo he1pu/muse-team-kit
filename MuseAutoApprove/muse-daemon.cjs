@@ -1,57 +1,66 @@
 'use strict';
 /*
- * muse.ai 一体化守护进程 v2.1：自动登录 / 会话续期 + 全自动审批（allow_always 永久允许）
+ * MuseAutoApprove 守护进程 v2.1（被动事件推送驱动，基于 muse-core 公共底层）
+ *
+ * 运行机制：
+ *   - 通过 chat.subscribe({}) 监听服务端实时推送的 approvals.snapshot 事件，收到待审批单即刻批复（零高频轮询）；
+ *   - 每 2 秒本地检查一次 stop 文件与 data/policy.json 热切换（不出网）；
+ *   - 每 5 分钟滚动续期 hatch_sess 并执行一次 connection.ping 保活探测；
+ *   - 断线自动重连；兼容旧版 --loop <ms> 启动参数（忽略轮询周期，平滑兼容旧 systemd 配置）。
  *
  * 用法:
- *   node muse-daemon.cjs                 # 常驻（默认 --loop 10000 --always --fallback-once）
- *   node muse-daemon.cjs --once          # 一次巡检
- *   node muse-daemon.cjs --check         # 体检：凭据来源 + 会话状态（本地读取、不出网）
- *   node muse-daemon.cjs --smoke         # 真测一次密码自动登录链路（会发一封验证码邮件），然后退出
- *   可选: --loop <ms> / --decision xxx / --scope xxx / --fallback-once / --no-fallback / --dry
- *
- * 凭据与会话:
- *   1) 密码模式: 环境变量 MUSE_USER / MUSE_PASSWORD 优先；其次 data/credentials.json；
- *   2) 无密码 OTP 模式: 用 work/login-lib.cjs --otp-start / --otp-finish 写入 data/cookies.json；
- *   3) 两者都没有且无会话 -> 打印友好提示后退出（退出码 2），不会崩溃。
- * 行为:
- *   1) 会话保活: 每 5 分钟 token touch（轮换 hatch_sess 写回 cookies.json => 30 天窗口永续）
- *   2) 审批轮询: 每 interval 扫 egress.approvals -> 对 pending 单发 allow_always(destination_domain)
- *   3) 自愈: 有密码凭据时会话失效 -> 自动全链登录；无密码凭据时若已有有效 cookies.json 仍可直接运行
- *
- * 日志: log/daemon-log.ndjson + log/auto-approve-log.ndjson（decide 记录同格式）
- * 停止: 写 data/muse-daemon.stop、Ctrl+C（SIGINT）或 systemd stop（SIGTERM）
- * 熔断: 自动登录撞验证码/限流/VM 鉴权失败时写 data/LOGIN_BLOCKED 并以 75 退出（见 work/login-guard.cjs），
- *       标记存在时拒绝启动；人工处理后 rm data/LOGIN_BLOCKED data/login-attempts.json
+ *   node MuseAutoApprove/muse-daemon.cjs                 # 常驻被动推送模式（默认 --always --fallback-once）
+ *   node MuseAutoApprove/muse-daemon.cjs --once          # 单次拉取并批复当前待审批单后退出
+ *   node MuseAutoApprove/muse-daemon.cjs --check         # 本地体检（不出网）
+ *   node MuseAutoApprove/muse-daemon.cjs --smoke         # 真测一次密码自动登录链路后退出
+ *   可选: --decision xxx / --scope xxx / --fallback-once / --no-fallback / --dry / --data-dir <dir> / --log-dir <dir>
  */
 const fs = require('fs');
-const paths = require('./work/paths.cjs');
-const { installProxy, PROXY } = require('./work/proxy.cjs');
-installProxy();
-const { login: rawLogin, resolveCredentials } = require('./work/login-lib.cjs');
-const guard = require('./work/login-guard.cjs');
-const { PolicyWatcher } = require('./work/policy.cjs');
-const login = (o) => guard.guardedLogin(rawLogin, o, x => log(typeof x === 'object' ? x : { event: 'guard', msg: String(x) }));
-/* 熔断后以 BLOCK_EXIT 退出（systemd 可配 RestartPreventExitStatus=75），保活脚本也不会再拉起 */
-function blockedExit(e) { if (e && e.code === 'LOGIN_BLOCKED') { log({ event: 'login_blocked_exit', exit: guard.BLOCK_EXIT, marker: guard.MARKER, error: e.message }); process.exit(guard.BLOCK_EXIT); } }
+const core = require('../muse-core/index.cjs');
+const { PolicyWatcher } = require('./lib/policy.cjs');
+const { extractPendingApprovals, decidePending, sweep } = require('./lib/approver.cjs');
 
-const DLOG = paths.DAEMON_LOG_PATH;
-const ALOG = paths.AUTO_APPROVE_LOG_PATH;
-const STOP = paths.DAEMON_STOP_PATH;
-const PIDF = paths.DAEMON_PID_PATH;
-const COOKIE_PATH = paths.COOKIE_PATH;
-const CONSOLE_LOG = paths.LOG_DIR + '/muse-console.log';
+const LOCAL_TICK_MS = 2000;
 const TOUCH_MS = 5 * 60 * 1000;
-const LOG_TRIM_MS  = 60 * 60 * 1000;      // 每小时检查一次日志体积
-const LOG_MAX_BYTES = 10 * 1024 * 1024;   // 单文件超过 10MB 触发裁剪，裁剪后保留末尾 ≤ 10MB
+const LOG_TRIM_MS = 60 * 60 * 1000;
+const LOG_MAX_BYTES = 10 * 1024 * 1024;
 
-function log(obj, toAlog) {
-  const line = JSON.stringify({ ts: Date.now(), ...obj });
-  try { fs.appendFileSync(DLOG, line + '\n'); } catch {}
-  if (toAlog) { try { fs.appendFileSync(ALOG, line + '\n'); } catch {} }
-  console.log(line);
+function parseArgs(argv) {
+  const a = {
+    mode: 'push',
+    legacyLoopArg: false,
+    decision: 'allow_always',
+    scope: 'destination_domain',
+    fallbackOnce: true,
+    dry: false,
+    check: false,
+    smoke: false,
+    dataDir: '',
+    logDir: '',
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const v = argv[i];
+    if (v === '--once') a.mode = 'once';
+    else if (v === '--check') a.check = true;
+    else if (v === '--smoke') a.smoke = true;
+    else if (v === '--loop') {
+      // 兼容旧版启动参数（v2.1 已改为纯事件推送，不再高频轮询）
+      a.mode = 'push';
+      a.legacyLoopArg = true;
+      if (argv[i + 1] && /^\d+$/.test(argv[i + 1])) i++;
+    } else if (v === '--decision') a.decision = argv[++i];
+    else if (v === '--always') { a.decision = 'allow_always'; if (!a.scope) a.scope = 'destination_domain'; }
+    else if (v === '--scope') a.scope = argv[++i];
+    else if (v === '--fallback-once') a.fallbackOnce = true;
+    else if (v === '--no-fallback') a.fallbackOnce = false;
+    else if (v === '--dry') a.dry = true;
+    else if (v === '--data-dir') a.dataDir = argv[++i] || '';
+    else if (v === '--log-dir') a.logDir = argv[++i] || '';
+  }
+  if ((a.decision === 'allow_always' || a.decision === 'deny_always') && !a.scope) a.scope = 'destination_domain';
+  return a;
 }
 
-/* 日志裁剪：单文件超过 LOG_MAX_BYTES 时保留末尾若干整行、总量压回上限内 */
 function trimLog(file) {
   try {
     const st = fs.statSync(file);
@@ -67,159 +76,111 @@ function trimLog(file) {
     }
     kept.reverse();
     fs.writeFileSync(file, kept.join('\n') + '\n');
-    console.error(`[log-trim] ${file} 已裁剪（保留末 ${kept.length} 行，约 ${Math.round(bytes / 1024 / 1024 * 10) / 10}MB）`);
   } catch {}
-}
-
-/* 会话体检（本地读取，不出网） */
-function daysText(st) { return st.expiresInDays != null ? ('hatch_sess 约剩 ' + st.expiresInDays + ' 天') : 'hatch_sess 有效（过期时间未能从 token 解析，按 30 天计）'; }
-function sessionStatus() {
-  const out = { cookieFile: false, session: false, expiresInDays: null, expired: null };
-  let list;
-  try { list = JSON.parse(fs.readFileSync(COOKIE_PATH, 'utf8')); } catch { return out; }
-  out.cookieFile = true;
-  const c = Array.isArray(list) ? list.find(x => x && x.name === 'hatch_sess') : null;
-  if (c && typeof c.value === 'string' && c.value.length > 10) {
-    out.session = true;
-    try {
-      const b64 = String(c.value).split('.')[0].replace(/-/g, '+').replace(/_/g, '/');
-      const payload = JSON.parse(Buffer.from(b64, 'base64').toString('utf8'));
-      if (payload && payload.exp) {
-        const secs = payload.exp - Math.floor(Date.now() / 1000);
-        out.expiresInDays = Math.round(secs / 8640) / 10;
-        out.expired = secs <= 0;
-      }
-    } catch {}
-  }
-  return out;
-}
-
-function parseArgs(argv) {
-  const a = { mode: 'loop', interval: 10000, decision: 'allow_always', scope: 'destination_domain', fallbackOnce: true, dry: false, check: false, smoke: false };
-  for (let i = 0; i < argv.length; i++) {
-    const v = argv[i];
-    if (v === '--once') a.mode = 'once';
-    else if (v === '--check') a.check = true;
-    else if (v === '--smoke') a.smoke = true;
-    else if (v === '--loop') { a.mode = 'loop'; if (argv[i + 1] && /^\d+$/.test(argv[i + 1])) a.interval = parseInt(argv[++i], 10); }
-    else if (v === '--decision') a.decision = argv[++i];
-    else if (v === '--always') { a.decision = 'allow_always'; if (!a.scope) a.scope = 'destination_domain'; }
-    else if (v === '--scope') a.scope = argv[++i];
-    else if (v === '--fallback-once') a.fallbackOnce = true;
-    else if (v === '--no-fallback') a.fallbackOnce = false;
-    else if (v === '--dry') a.dry = true;
-  }
-  if ((a.decision === 'allow_always' || a.decision === 'deny_always') && !a.scope) a.scope = 'destination_domain';
-  return a;
-}
-
-function buildDecideParams(id, opts) {
-  const p = { approval_id: id, decision: opts.decision };
-  if ((opts.decision === 'allow_always' || opts.decision === 'deny_always') && opts.scope) {
-    p.always_scope = opts.scope;
-    if (opts.decision === 'allow_always') p.allow_always_scope = opts.scope;
-  }
-  return p;
-}
-
-/* 需要重新登录的错误判定：cookie 文件丢失 / 会话失效 / token 拒绝 */
-function needsLogin(e) {
-  const s = String((e && e.message) || e);
-  // VM 绑定不匹配：重新登录（发 OTP）修不好，直接熔断
-  if (guard.isVmAuthNoMatch(e)) blockedExit(guard.tripBlock('vm_auth_no_match', s, x => log(x)));
-  return /ENOENT|token (401|403)|unauthor|forbidden|invalid session/i.test(s);
-}
-
-async function sweep(conn, opts, rpc) {
-  let list;
-  try { list = await rpc.rpcCall(conn, 'egress.approvals', {}); }
-  catch (e) { log({ event: 'list_error', error: e.message }, true); throw e; }
-  const pending = (list && list.pending) || [];
-  const pa = (list && list.pending_approvals) || [];
-  const ids = new Set([...pending.map(p => p.approval_id), ...pa.map(p => p.approval_id)].filter(Boolean));
-  if (ids.size === 0) { log({ event: 'heartbeat', pending: 0 }, true); return 0; }
-  log({ event: 'pending_found', count: ids.size, ids: [...ids] }, true);
-  let done = 0;
-  for (const id of ids) {
-    if (opts.dry) { log({ event: 'dry_skip', approval_id: id }, true); continue; }
-    try {
-      const r = await rpc.rpcCall(conn, 'egress.approval.decide', buildDecideParams(id, opts));
-      const a = (r && r.approval) || {};
-      log({ event: 'decided', approval_id: id, decision: opts.decision, scope: opts.scope, status: a.status, applied_rules: Array.isArray(a.applied_rule_entries) ? a.applied_rule_entries.length : null }, true);
-      done++;
-    } catch (e) {
-      log({ event: 'decide_error', approval_id: id, error: e.message }, true);
-      if (opts.fallbackOnce && opts.decision !== 'allow_once') {
-        try {
-          const r2 = await rpc.rpcCall(conn, 'egress.approval.decide', { approval_id: id, decision: 'allow_once' });
-          log({ event: 'decided_fallback', approval_id: id, status: (r2.approval || {}).status }, true);
-          done++;
-        } catch (e2) { log({ event: 'fallback_error', approval_id: id, error: e2.message }, true); }
-      }
-    }
-  }
-  return done;
-}
-
-/* 带自愈的连接：会话类错误（ENOENT/401/403）尝试密码自动登录（最多 4 轮）；无密码凭据直接抛出退出码 2 */
-async function connectWithHeal(rpc) {
-  let lastErr = null;
-  for (let i = 1; i <= 4; i++) {
-    try { return await rpc.connect(); }
-    catch (e) {
-      lastErr = e;
-      log({ event: 'connect_retry', attempt: i, error: e.message });
-      if (needsLogin(e)) {
-        try {
-          const r = await login({ log: m => log({ event: 'login', msg: m }) });
-          log({ event: 'auto_login_ok', frlAccountId: r.frlAccountId, credentialSource: r.source });
-        } catch (e2) {
-          log({ event: 'auto_login_error', error: e2.message, code: e2.code || null });
-          if (e2.code === 'NO_CREDENTIALS') throw e2;
-          blockedExit(e2);
-        }
-      }
-      await new Promise(r => setTimeout(r, 2000));
-    }
-  }
-  throw lastErr;
 }
 
 (async () => {
   const opts = parseArgs(process.argv.slice(2));
-  if (!opts.check && guard.isBlocked()) { console.error('LOGIN_BLOCKED marker present (' + guard.MARKER + '): ' + JSON.stringify(guard.readMarker()) + '\nrefusing to start; after manual login: ' + guard.CLEAR_HINT); process.exit(guard.BLOCK_EXIT); }
+  const dirOpts = {
+    dataDir: opts.dataDir || undefined,
+    logDir: opts.logDir || undefined,
+  };
+  const paths = core.resolvePaths(dirOpts);
+  core.ensureDir(paths.DATA_DIR);
+  core.ensureDir(paths.LOG_DIR);
+  const guard = core.createLoginGuard(dirOpts);
 
-  /* ---- 体检模式：只本地读，不出网，不写 pid ---- */
+  function log(obj, toAlog) {
+    const line = JSON.stringify({ ts: Date.now(), ...obj });
+    try { fs.appendFileSync(paths.DAEMON_LOG_PATH, line + '\n'); } catch {}
+    if (toAlog) { try { fs.appendFileSync(paths.AUTO_APPROVE_LOG_PATH, line + '\n'); } catch {} }
+    console.log(line);
+  }
+
+  const guardedLogin = (o) => guard.guardedLogin(
+    core.login,
+    { ...dirOpts, ...o },
+    x => log(typeof x === 'object' ? x : { event: 'guard', msg: String(x) })
+  );
+
+  function blockedExit(e) {
+    if (e && e.code === 'LOGIN_BLOCKED') {
+      log({ event: 'login_blocked_exit', exit: guard.BLOCK_EXIT, marker: guard.MARKER, error: e.message });
+      process.exit(guard.BLOCK_EXIT);
+    }
+  }
+
+  function needsLogin(e) {
+    const s = String((e && e.message) || e);
+    if (guard.isVmAuthNoMatch(e)) blockedExit(guard.tripBlock('vm_auth_no_match', s, x => log(x)));
+    return /ENOENT|token (401|403)|unauthor|forbidden|invalid session|缺少有效的 hatch_sess/i.test(s);
+  }
+
+  async function connectWithHeal() {
+    let lastErr = null;
+    for (let i = 1; i <= 4; i++) {
+      try {
+        return await core.connect(dirOpts);
+      } catch (e) {
+        lastErr = e;
+        log({ event: 'connect_retry', attempt: i, error: e.message });
+        if (needsLogin(e)) {
+          try {
+            const r = await guardedLogin({ log: m => log({ event: 'login', msg: m }) });
+            log({ event: 'auto_login_ok', frlAccountId: r.frlAccountId, credentialSource: r.source });
+          } catch (e2) {
+            log({ event: 'auto_login_error', error: e2.message, code: e2.code || null });
+            if (e2.code === 'NO_CREDENTIALS') throw e2;
+            blockedExit(e2);
+          }
+        }
+        await new Promise(r => setTimeout(r, 2000));
+      }
+    }
+    throw lastErr;
+  }
+
+  if (!opts.check && guard.isBlocked()) {
+    console.error(`LOGIN_BLOCKED marker present (${guard.MARKER}): ${JSON.stringify(guard.readMarker())}\nrefusing to start; after manual login: ${guard.CLEAR_HINT}`);
+    process.exit(guard.BLOCK_EXIT);
+  }
+
+  /* ---- 体检模式（不出网） ---- */
   if (opts.check) {
-    let credInfo = null, credErr = null;
-    try { const c = resolveCredentials({}); credInfo = { email: c.email, source: c.source }; }
-    catch (e) { credErr = e; }
-    const st = sessionStatus();
-    const srcMap = { env: '环境变量 MUSE_USER/MUSE_PASSWORD', file: 'data/credentials.json', mixed: '环境变量+文件混合（可能不完整）', argument: '命令行参数' };
+    let credInfo = null;
+    let credErr = null;
+    try {
+      const c = core.resolveCredentials(dirOpts);
+      credInfo = { email: c.email, source: c.source };
+    } catch (e) { credErr = e; }
+    const st = core.sessionStatus(dirOpts);
+    const srcMap = { env: '环境变量 MUSE_USER/MUSE_PASSWORD', file: paths.CRED_PATH, mixed: '环境变量+文件混合', argument: '命令行参数' };
     console.log('--- muse-daemon 体检（本地，不出网） ---');
-    console.log('网络: ' + (PROXY ? '经代理 ' + PROXY : '直连（未设置 MUSE_PROXY）'));
+    console.log('模式: 被动事件推送驱动（chat.subscribe -> approvals.snapshot，无高频轮询）');
+    console.log('数据目录: ' + paths.DATA_DIR);
+    console.log('网络: ' + (core.PROXY ? '经代理 ' + core.PROXY : '直连（未设置 MUSE_PROXY）'));
     if (credInfo) console.log('凭据: OK (' + credInfo.email + '，来源: ' + (srcMap[credInfo.source] || credInfo.source) + ')');
     else console.log('凭据: 缺失 (' + (credErr && credErr.code === 'NO_CREDENTIALS' ? '无密码凭据；若用邮箱 OTP 登录可忽略' : credErr.message) + ')');
     console.log('会话: ' + (!st.cookieFile ? '无 cookies.json（需要登录）'
       : !st.session ? 'cookies.json 存在但无 hatch_sess（需要登录）'
       : st.expired ? 'hatch_sess 已过期（需要重新登录）'
-      : 'OK（' + daysText(st) + '）'));
-    const pw = new PolicyWatcher(opts);
+      : 'OK（' + core.daysText(st) + '）'));
+    const pw = new PolicyWatcher(opts, paths.POLICY_PATH);
     const pr = pw.reloadIfNeeded();
     console.log('策略: ' + (pr.error ? 'policy.json 解析异常（' + pr.error + '）'
-      : `decision=${pr.policy.decision} scope=${pr.policy.scope} fallbackOnce=${pr.policy.fallbackOnce} dry=${pr.policy.dry} paused=${pr.policy.paused} (来源: ${pr.source === 'file' ? 'data/policy.json' : '启动参数'})`));
+      : `decision=${pr.policy.decision} scope=${pr.policy.scope} fallbackOnce=${pr.policy.fallbackOnce} dry=${pr.policy.dry} paused=${pr.policy.paused} (来源: ${pr.source === 'file' ? paths.POLICY_PATH : '启动参数'})`));
     const ok = !!credInfo || (st.session && !st.expired);
     console.log('结论: ' + (ok
-      ? '可以启动（node muse-daemon.cjs）' + (!credInfo ? ' —— 当前以会话 cookie 模式运行（过期后可走 --otp-start / --otp-finish 重登）' : '')
-      : '无法启动 —— 请配置密码凭据，或运行 node work/login-lib.cjs --otp-start --email <邮箱> 走邮箱验证码登录'));
+      ? '可以启动（node MuseAutoApprove/muse-daemon.cjs）' + (!credInfo ? ' —— 当前以会话 cookie 模式运行' : '')
+      : '无法启动 —— 请配置密码凭据，或运行 node muse-core/lib/auth.cjs --otp-start --email <邮箱> 登录'));
     process.exit(ok ? 0 : 2);
   }
 
-  /* ---- smoke：真跑一次密码自动登录链路（会发一封邮件），然后退出 ---- */
+  /* ---- smoke ---- */
   if (opts.smoke) {
     log({ event: 'smoke_start' });
     try {
-      const r = await login({ log: m => log({ event: 'login', msg: m }) });
+      const r = await guardedLogin({ log: m => log({ event: 'login', msg: m }) });
       log({ event: 'smoke_ok', frlAccountId: r.frlAccountId, credentialSource: r.source });
       console.log('SMOKE OK: 登录链路全通（凭据来源: ' + r.source + '）。');
       process.exit(0);
@@ -227,129 +188,215 @@ async function connectWithHeal(rpc) {
       log({ event: 'smoke_error', error: e.message, code: e.code || null });
       if (e.code === 'NO_CREDENTIALS') { console.error('\n' + e.message + '\n'); process.exit(2); }
       if (e.code === 'LOGIN_BLOCKED') { console.error('LOGIN_BLOCKED:', e.message); process.exit(guard.BLOCK_EXIT); }
-      console.error('SMOKE FAIL:', e.message); process.exit(1);
+      console.error('SMOKE FAIL:', e.message);
+      process.exit(1);
     }
   }
 
-  /* ---- pid-guard：已有守护在跑则退出 ---- */
+  /* ---- pid-guard ---- */
   try {
-    const old = parseInt(fs.readFileSync(PIDF, 'utf8'), 10);
+    const old = parseInt(fs.readFileSync(paths.DAEMON_PID_PATH, 'utf8'), 10);
     if (old && old !== process.pid) {
-      try { process.kill(old, 0); console.error('another muse-daemon is already running: pid ' + old + ' -> exit'); process.exit(0); }
-      catch {}
+      try {
+        process.kill(old, 0);
+        console.error('another muse-daemon is already running: pid ' + old + ' -> exit');
+        process.exit(0);
+      } catch {}
     }
   } catch {}
 
-  /* ---- 启动体检：无凭据且无会话 -> 友好提示退出（而不是崩溃） ---- */
-  {
-    let credOk = false, credEmail = '', credSource = '';
-    try { const c = resolveCredentials({}); credOk = true; credEmail = c.email; credSource = c.source; }
-    catch (e) {
-      if (e.code !== 'NO_CREDENTIALS') throw e;
-      const st = sessionStatus();
-      if (st.session && !st.expired) {
-        console.log('提示: 未配置密码凭据，但检测到有效会话（' + daysText(st) + '），将以会话模式直接运行。');
-      } else {
-        console.error('\n==================== 无法启动 ====================');
-        console.error('没有可用的登录凭据，也没有有效会话 cookie（' + (st.cookieFile ? 'hatch_sess 缺失或已过期' : 'cookies.json 不存在') + '）。');
-        console.error('请任选其一配置后重试：');
-        console.error('  [A] 密码环境变量:  MUSE_USER=你的邮箱   MUSE_PASSWORD=你的密码');
-        console.error('  [B] 密码文件:      ' + paths.CRED_PATH);
-        console.error('                    内容: {"email":"你的邮箱","password":"你的密码"}');
-        console.error('  [C] 无密码邮箱 OTP: node work/login-lib.cjs --otp-start --email 你的邮箱');
-        console.error('                     读邮件取码后运行: node work/login-lib.cjs --otp-finish --code-stdin');
-        console.error('');
-        console.error('说明: 30 天内跑过一次后每 5 分钟自动续期，平时不再需要重新登录。');
-        console.error('==================================================\n');
-        process.exit(2);
-      }
+  /* ---- 启动体检 ---- */
+  try {
+    const c = core.resolveCredentials(dirOpts);
+    console.log(`凭据就绪（${c.email}，来源: ${c.source}）。`);
+  } catch (e) {
+    if (e.code !== 'NO_CREDENTIALS') throw e;
+    const st = core.sessionStatus(dirOpts);
+    if (st.session && !st.expired) {
+      console.log(`提示: 未配置密码凭据，但检测到有效会话（${core.daysText(st)}），将以会话模式直接运行。`);
+    } else {
+      console.error('\n==================== 无法启动 ====================');
+      console.error('没有可用的登录凭据，也没有有效会话 cookie。');
+      console.error('请任选其一配置后重试：');
+      console.error('  [A] 密码环境变量:  MUSE_USER=你的邮箱   MUSE_PASSWORD=你的密码');
+      console.error('  [B] 密码文件:      ' + paths.CRED_PATH);
+      console.error('  [C] 无密码邮箱 OTP: node muse-core/lib/auth.cjs --otp-start --email 你的邮箱');
+      console.error('                     读码后运行: node muse-core/lib/auth.cjs --otp-finish --code-stdin');
+      console.error('==================================================\n');
+      process.exit(2);
     }
-    if (credOk) console.log('凭据就绪（' + credEmail + '，来源: ' + credSource + '）。');
   }
-  try { fs.writeFileSync(PIDF, String(process.pid)); } catch {}
 
-  const policyWatcher = new PolicyWatcher(opts);
+  try { fs.writeFileSync(paths.DAEMON_PID_PATH, String(process.pid), { mode: 0o600 }); } catch {}
+
+  const policyWatcher = new PolicyWatcher(opts, paths.POLICY_PATH);
   const initPolicy = policyWatcher.reloadIfNeeded();
   let activeOpts = { ...opts, ...initPolicy.policy };
   if (initPolicy.error) log({ event: 'policy_reload_error', error: initPolicy.error }, true);
 
-  log({ event: 'daemon_start', mode: opts.mode, interval: opts.interval, decision: activeOpts.decision, scope: activeOpts.scope, fallbackOnce: activeOpts.fallbackOnce, dry: activeOpts.dry, paused: activeOpts.paused, policySource: initPolicy.source, pid: process.pid, proxy: PROXY || 'direct' });
-  const rpc = require('./work/muse-rpc.cjs');
-  let conn = await connectWithHeal(rpc);
-  log({ event: 'connected', pid: process.pid });
+  log({
+    event: 'daemon_start',
+    mode: opts.mode,
+    legacyLoopIgnored: opts.legacyLoopArg,
+    decision: activeOpts.decision,
+    scope: activeOpts.scope,
+    fallbackOnce: activeOpts.fallbackOnce,
+    dry: activeOpts.dry,
+    paused: activeOpts.paused,
+    policySource: initPolicy.source,
+    pid: process.pid,
+    proxy: core.PROXY || 'direct',
+    dataDir: paths.DATA_DIR,
+  });
+
   if (opts.mode === 'once') {
-    const n = activeOpts.paused ? 0 : await sweep(conn, activeOpts, rpc);
+    const conn = await connectWithHeal();
+    log({ event: 'connected', pid: process.pid, vmId: conn.vm.vmId });
+    const n = activeOpts.paused ? 0 : await sweep(conn, activeOpts, log);
     log({ event: 'once_done', decided: n, paused: activeOpts.paused });
-    try { conn.ws.close(); } catch {}
+    conn.close();
     process.exit(0);
   }
+
+  /* ---- 常驻被动事件推送模式 ---- */
   let stopped = false;
+  let activeConn = null;
+  let activeSub = null;
+  let lastTouch = Date.now();
+  let lastTrim = Date.now();
+  const inFlight = new Set();
+
   function shutdown(sig) {
     if (stopped) return;
     stopped = true;
     log({ event: String(sig).toLowerCase() });
-    try { conn.ws.close(); } catch {}
+    if (activeSub) try { activeSub.stop(); } catch {}
+    if (activeConn) try { activeConn.close(); } catch {}
     process.exit(0);
   }
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
-  let lastTouch = Date.now();  // connect() 刚 mint 过 token，无需立刻再 touch
-  let lastTrim  = Date.now();  // 日志裁剪计时器
-  while (!stopped) {
-    if (fs.existsSync(STOP)) { log({ event: 'stop_file' }); break; }
-    const pRes = policyWatcher.reloadIfNeeded();
-    if (pRes.error) {
-      log({ event: 'policy_reload_error', error: pRes.error }, true);
-    } else if (pRes.changed) {
-      activeOpts = { ...opts, ...pRes.policy };
-      log({ event: 'policy_reloaded', source: pRes.source, decision: activeOpts.decision, scope: activeOpts.scope, fallbackOnce: activeOpts.fallbackOnce, dry: activeOpts.dry, paused: activeOpts.paused }, true);
-    }
-    // 日志裁剪（每小时一次，防长期运行撑满磁盘）
-    if (Date.now() - lastTrim > LOG_TRIM_MS) {
-      lastTrim = Date.now();
-      trimLog(DLOG); trimLog(ALOG); trimLog(CONSOLE_LOG);
-    }
-    if (Date.now() - lastTouch > TOUCH_MS) {
-      try { await rpc.mintToken(); lastTouch = Date.now(); log({ event: 'session_touch_ok' }); }
-      catch (e) {
-        log({ event: 'session_touch_error', error: e.message });
-        if (needsLogin(e)) {
-          try {
-            const r = await login({ log: m => log({ event: 'login', msg: m }) });
-            log({ event: 'auto_login_ok', frlAccountId: r.frlAccountId, credentialSource: r.source });
-            lastTouch = Date.now();
-          } catch (e2) {
-            log({ event: 'auto_login_error', error: e2.message, code: e2.code || null });
-            if (e2.code === 'NO_CREDENTIALS') throw e2;
-            blockedExit(e2);
+
+  async function runPushSession(conn) {
+    const sub = conn.openStream('chat.subscribe', {}, (evt) => {
+      const name = evt && (evt.event || evt.type);
+      if (name !== 'approvals.snapshot') return;
+      const pending = extractPendingApprovals(evt.payload || evt);
+      if (pending.length === 0) return;
+      if (activeOpts.paused) {
+        log({ event: 'paused_skip', count: pending.length, ids: pending.map(p => p.approval_id) }, true);
+        return;
+      }
+      decidePending(conn, pending, activeOpts, log, inFlight).catch((e) => {
+        log({ event: 'push_decide_error', error: e.message }, true);
+      });
+    }, { ackOnResponseMeta: true });
+
+    activeSub = sub;
+    await sub.ack;
+    log({ event: 'subscribed_push', vmId: conn.vm.vmId }, true);
+
+    let maintenanceErr = null;
+    const tick = setInterval(async () => {
+      if (stopped) return;
+      if (fs.existsSync(paths.DAEMON_STOP_PATH)) {
+        log({ event: 'stop_file' });
+        stopped = true;
+        sub.stop();
+        return;
+      }
+
+      // 本地策略热加载（每 2 秒一次本地 stat，不出网）
+      const prevPaused = activeOpts.paused;
+      const pRes = policyWatcher.reloadIfNeeded();
+      if (pRes.error) {
+        log({ event: 'policy_reload_error', error: pRes.error }, true);
+      } else if (pRes.changed) {
+        activeOpts = { ...opts, ...pRes.policy };
+        log({
+          event: 'policy_reloaded',
+          source: pRes.source,
+          decision: activeOpts.decision,
+          scope: activeOpts.scope,
+          fallbackOnce: activeOpts.fallbackOnce,
+          dry: activeOpts.dry,
+          paused: activeOpts.paused,
+        }, true);
+        // 从暂停恢复时，立刻补扫一次暂停期间积压的审批单
+        if (prevPaused && !activeOpts.paused) {
+          sweep(conn, activeOpts, log, inFlight).catch(e => log({ event: 'resume_sweep_error', error: e.message }));
+        }
+      }
+
+      if (Date.now() - lastTrim > LOG_TRIM_MS) {
+        lastTrim = Date.now();
+        trimLog(paths.DAEMON_LOG_PATH);
+        trimLog(paths.AUTO_APPROVE_LOG_PATH);
+        trimLog(paths.CONSOLE_LOG_PATH);
+      }
+
+      // 每 5 分钟滚动续期会话 + 轻量 ping 探测连接存活
+      if (Date.now() - lastTouch > TOUCH_MS) {
+        lastTouch = Date.now();
+        try {
+          await core.mintToken(dirOpts);
+          await conn.call('connection.ping', {}, { timeoutMs: 10000 });
+          log({ event: 'session_touch_ok' });
+        } catch (e) {
+          log({ event: 'session_touch_error', error: e.message });
+          if (needsLogin(e)) {
+            try {
+              const r = await guardedLogin({ log: m => log({ event: 'login', msg: m }) });
+              log({ event: 'auto_login_ok', frlAccountId: r.frlAccountId, credentialSource: r.source });
+            } catch (e2) {
+              log({ event: 'auto_login_error', error: e2.message, code: e2.code || null });
+              if (e2.code === 'NO_CREDENTIALS') { maintenanceErr = e2; sub.stop(); return; }
+              blockedExit(e2);
+            }
           }
+          // ping 或续期异常时主动重建连接与订阅流
+          maintenanceErr = maintenanceErr || e;
+          sub.stop();
         }
       }
+    }, LOCAL_TICK_MS);
+
+    try {
+      await sub.done;
+    } finally {
+      clearInterval(tick);
+      activeSub = null;
     }
-    if (activeOpts.paused) {
-      log({ event: 'heartbeat', paused: true }, true);
-    } else {
-      try {
-        await sweep(conn, activeOpts, rpc);
-      } catch (e) {
-        log({ event: 'sweep_error', error: e.message });
-        try { conn.ws.close(); } catch {}
-        await new Promise(r => setTimeout(r, 1500));
-        try { conn = await connectWithHeal(rpc); log({ event: 'reconnected' }); }
-        catch (e2) {
-          log({ event: 'reconnect_error', error: e2.message, code: e2.code || null });
-          if (e2.code === 'NO_CREDENTIALS') throw e2;
-          await new Promise(r => setTimeout(r, 5000));
-        }
-      }
-    }
-    await new Promise(r => setTimeout(r, opts.interval));
+    if (maintenanceErr) throw maintenanceErr;
   }
-  try { conn.ws.close(); } catch {}
+
+  let firstConnect = true;
+  while (!stopped) {
+    if (fs.existsSync(paths.DAEMON_STOP_PATH)) { log({ event: 'stop_file' }); break; }
+    try {
+      const conn = await connectWithHeal();
+      activeConn = conn;
+      lastTouch = Date.now();
+      log({ event: firstConnect ? 'connected' : 'reconnected', pid: process.pid, vmId: conn.vm.vmId });
+      firstConnect = false;
+      await runPushSession(conn);
+    } catch (e) {
+      if (e && e.code === 'NO_CREDENTIALS') throw e;
+      blockedExit(e);
+      if (!stopped) log({ event: 'stream_reconnect', error: e.message });
+    } finally {
+      if (activeConn) {
+        try { activeConn.close(); } catch {}
+        activeConn = null;
+      }
+    }
+    if (!stopped) await new Promise(r => setTimeout(r, 2500));
+  }
+
   process.exit(0);
 })().catch(e => {
   if (e && e.code === 'NO_CREDENTIALS') { console.error('\n' + e.message + '\n'); process.exit(2); }
-  if (e && e.code === 'LOGIN_BLOCKED') { console.error('LOGIN_BLOCKED:', e.message); process.exit(guard.BLOCK_EXIT); }
+  if (e && e.code === 'LOGIN_BLOCKED') { console.error('LOGIN_BLOCKED:', e.message); process.exit(core.BLOCK_EXIT); }
   console.error('DAEMON FATAL:', (e && e.message) || e);
   process.exit(1);
 });

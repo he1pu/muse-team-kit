@@ -2,23 +2,17 @@
 /*
  * 运行时审批策略管理与热加载（data/policy.json）
  *
- * 设计目标：
- *   1. muse-daemon.cjs 每轮巡检前检查 data/policy.json，变更后 <=10 秒内生效，
- *      无需重启进程或断开 Noise WebSocket，也不会打断 5 分钟会话续期。
- *   2. 白名单字段与枚举校验：热切换仅允许 allow_once / allow_session / allow_always，
- *      防止误写或提示词注入写入 deny_always 导致沙盒对外请求全失败。
- *   3. data/policy.json 不存在时自动回退为启动命令行参数（100% 向后兼容）。
- *
  * CLI 用法:
- *   node work/policy.cjs show
- *   node work/policy.cjs set [--decision allow_once|allow_session|allow_always]
- *                            [--scope destination_domain|entity]
- *                            [--fallback-once|--no-fallback]
- *                            [--dry|--no-dry] [--paused|--resume]
- *   node work/policy.cjs clear
+ *   node MuseAutoApprove/lib/policy.cjs show [--data-dir <dir>]
+ *   node MuseAutoApprove/lib/policy.cjs set [--decision allow_once|allow_session|allow_always]
+ *                                           [--scope destination_domain|entity]
+ *                                           [--fallback-once|--no-fallback]
+ *                                           [--dry|--no-dry] [--paused|--resume]
+ *                                           [--data-dir <dir>]
+ *   node MuseAutoApprove/lib/policy.cjs clear [--data-dir <dir>]
  */
 const fs = require('fs');
-const paths = require('./paths.cjs');
+const { resolvePaths, writeSecretJson } = require('../../muse-core/lib/paths.cjs');
 
 const ALLOWED_DECISIONS = new Set(['allow_once', 'allow_session', 'allow_always']);
 const ALLOWED_SCOPES = new Set(['destination_domain', 'entity']);
@@ -42,7 +36,6 @@ function normalizeBase(baseOpts = {}) {
   };
 }
 
-/* 严格校验 policy.json，返回合并 baseOpts 后的标准化策略 */
 function validatePolicy(raw, baseOpts = {}) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error('policy.json 必须是 JSON 对象');
@@ -50,8 +43,7 @@ function validatePolicy(raw, baseOpts = {}) {
   for (const k of Object.keys(raw)) {
     if (!ALLOWED_KEYS.has(k)) throw new Error(`不允许的策略字段: ${k}`);
   }
-  const base = normalizeBase(baseOpts);
-  const out = { ...base };
+  const out = normalizeBase(baseOpts);
 
   if (raw.decision !== undefined) {
     if (typeof raw.decision !== 'string' || !ALLOWED_DECISIONS.has(raw.decision)) {
@@ -83,7 +75,7 @@ function policyEquals(a, b) {
 }
 
 class PolicyWatcher {
-  constructor(baseOpts = {}, policyPath = paths.POLICY_PATH) {
+  constructor(baseOpts = {}, policyPath = resolvePaths().POLICY_PATH) {
     this.baseOpts = normalizeBase(baseOpts);
     this.policyPath = policyPath;
     this.active = { ...this.baseOpts };
@@ -93,7 +85,6 @@ class PolicyWatcher {
     this.lastErrorKey = null;
   }
 
-  /* 每轮巡检调用：无变化零开销；合法变更则更新 active 并返回 changed=true；非法则保留旧策略并仅报错一次 */
   reloadIfNeeded() {
     let st = null;
     try {
@@ -127,8 +118,7 @@ class PolicyWatcher {
     }
 
     try {
-      const parsed = JSON.parse(rawText);
-      const next = validatePolicy(parsed, this.baseOpts);
+      const next = validatePolicy(JSON.parse(rawText), this.baseOpts);
       this.lastMtimeMs = st.mtimeMs;
       this.lastRaw = rawText;
       this.lastErrorKey = null;
@@ -153,28 +143,25 @@ class PolicyWatcher {
   }
 }
 
-function readPolicyFile(policyPath = paths.POLICY_PATH) {
+function readPolicyFile(policyPath = resolvePaths().POLICY_PATH) {
   if (!fs.existsSync(policyPath)) return null;
-  const parsed = JSON.parse(fs.readFileSync(policyPath, 'utf8'));
-  return validatePolicy(parsed, DEFAULT_POLICY);
+  return validatePolicy(JSON.parse(fs.readFileSync(policyPath, 'utf8')), DEFAULT_POLICY);
 }
 
-function writePolicyPatch(patch, policyPath = paths.POLICY_PATH) {
+function writePolicyPatch(patch, policyPath = resolvePaths().POLICY_PATH) {
   let current = { ...DEFAULT_POLICY };
   if (fs.existsSync(policyPath)) {
     try { current = readPolicyFile(policyPath) || current; } catch {}
   }
   const merged = validatePolicy({ ...current, ...patch }, DEFAULT_POLICY);
   const payload = { ...merged, updatedAt: new Date().toISOString() };
-  const tmp = `${policyPath}.tmp.${process.pid}`;
-  fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + '\n', { mode: 0o600 });
-  fs.renameSync(tmp, policyPath);
-  try { fs.chmodSync(policyPath, 0o600); } catch {}
+  writeSecretJson(policyPath, payload, 2);
   return payload;
 }
 
 function parseSetArgs(argv) {
   const patch = {};
+  let dataDir = '';
   for (let i = 0; i < argv.length; i++) {
     const v = argv[i];
     if (v === '--decision') patch.decision = argv[++i];
@@ -187,12 +174,18 @@ function parseSetArgs(argv) {
     else if (v === '--no-dry') patch.dry = false;
     else if (v === '--paused' || v === '--pause') patch.paused = true;
     else if (v === '--resume' || v === '--no-paused') patch.paused = false;
+    else if (v === '--data-dir') dataDir = argv[++i] || '';
     else throw new Error(`未知参数: ${v}`);
   }
   if (Object.keys(patch).length === 0) {
     throw new Error('请至少指定一个要修改的策略参数（如 --decision allow_once / --always / --paused / --resume）');
   }
-  return patch;
+  return { patch, dataDir };
+}
+
+function extractDataDir(argv) {
+  const idx = argv.indexOf('--data-dir');
+  return idx >= 0 ? (argv[idx + 1] || '') : '';
 }
 
 module.exports = {
@@ -209,25 +202,29 @@ if (require.main === module) {
   const [cmd, ...rest] = process.argv.slice(2);
   try {
     if (cmd === 'show') {
-      if (!fs.existsSync(paths.POLICY_PATH)) {
-        console.log(JSON.stringify({ source: 'none (using daemon startup CLI defaults)', path: paths.POLICY_PATH }, null, 2));
+      const pPath = resolvePaths({ dataDir: extractDataDir(rest) || undefined }).POLICY_PATH;
+      if (!fs.existsSync(pPath)) {
+        console.log(JSON.stringify({ source: 'none (using daemon startup CLI defaults)', path: pPath }, null, 2));
       } else {
-        console.log(JSON.stringify(JSON.parse(fs.readFileSync(paths.POLICY_PATH, 'utf8')), null, 2));
+        console.log(JSON.stringify(JSON.parse(fs.readFileSync(pPath, 'utf8')), null, 2));
       }
       process.exit(0);
     }
     if (cmd === 'set') {
-      const saved = writePolicyPatch(parseSetArgs(rest));
+      const { patch, dataDir } = parseSetArgs(rest);
+      const pPath = resolvePaths({ dataDir: dataDir || undefined }).POLICY_PATH;
+      const saved = writePolicyPatch(patch, pPath);
       console.log('POLICY UPDATED ->', JSON.stringify(saved));
       process.exit(0);
     }
     if (cmd === 'clear') {
-      try { fs.rmSync(paths.POLICY_PATH); console.log('POLICY CLEARED (reverted to daemon startup CLI defaults)'); }
+      const pPath = resolvePaths({ dataDir: extractDataDir(rest) || undefined }).POLICY_PATH;
+      try { fs.rmSync(pPath); console.log('POLICY CLEARED (reverted to daemon startup CLI defaults)'); }
       catch (e) { if (e.code === 'ENOENT') console.log('POLICY ALREADY EMPTY'); else throw e; }
       process.exit(0);
     }
-    console.log('usage: node work/policy.cjs <show|set|clear> [options]');
-    console.log('  set options: --decision allow_once|allow_session|allow_always --always --once --scope destination_domain|entity --fallback-once|--no-fallback --dry|--no-dry --paused|--resume');
+    console.log('usage: node MuseAutoApprove/lib/policy.cjs <show|set|clear> [options]');
+    console.log('  set options: --decision allow_once|allow_session|allow_always --always --once --scope destination_domain|entity --fallback-once|--no-fallback --dry|--no-dry --paused|--resume [--data-dir <dir>]');
     process.exit(cmd ? 1 : 0);
   } catch (e) {
     console.error('POLICY ERR:', e.message);

@@ -1,0 +1,17 @@
+{
+  "name": "muse-client",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Headless muse.ai CLI & SDK for chat, approvals, permissions, browser settings, vault credentials, connectors, channels, data controls, and devices (built on muse-core).",
+  "main": "index.cjs",
+  "bin": {
+    "muse-cli": "./muse-cli.cjs"
+  },
+  "engines": {
+    "node": ">=20.18"
+  },
+  "scripts": {
+    "test": "node test/client.test.cjs",
+    "cli": "node muse-cli.cjs"
+  }
+}

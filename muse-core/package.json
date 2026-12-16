@@ -1,0 +1,22 @@
+{
+  "name": "muse-core",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Shared core for muse.ai headless clients: auth (password + email OTP), login guard, proxy, Noise-XX transport, and multiplexed RPC/NDJSON streaming.",
+  "main": "index.cjs",
+  "engines": {
+    "node": ">=20.18"
+  },
+  "scripts": {
+    "test": "node test/core.test.cjs",
+    "login": "node lib/auth.cjs",
+    "otp-start": "node lib/auth.cjs --otp-start",
+    "otp-finish": "node lib/auth.cjs --otp-finish"
+  },
+  "dependencies": {
+    "undici": "^7.30.0",
+    "ws": "^8.21.3",
+    "https-proxy-agent": "^7.0.6",
+    "sodium-native": "^5.1.0"
+  }
+}
