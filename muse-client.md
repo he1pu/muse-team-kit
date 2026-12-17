@@ -267,10 +267,13 @@ node MuseClient/muse-cli.cjs approval list
 
 ### 3. 日常更新（保留现有会话与配置）
 
-直接按仓库根目录 [`update.md`](./update.md) 执行，或手动运行：
+直接按仓库根目录 [`update.md`](./update.md) 执行（会先纯只读比对远端，已是最新直接退出），或手动先只读检查再更新：
 
 ```bash
 cd "$REPO"
+# 先只读检查远端是否有新提交（无输出则已是最新，无需后续拉取与重启）
+git fetch --quiet && git log --oneline HEAD..@{u}
+
 git pull --ff-only
 npm --prefix muse-core install --no-audit --no-fund
 npm --prefix muse-core test

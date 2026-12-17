@@ -1,25 +1,28 @@
 ---
 name: muse-update
-description: "一键升级与更新 muse-team-kit（MuseAutoApprove / MuseClient / muse-core）：自动识别当前环境是旧版 v1（MuseAutoApprove/work/ 与 MuseAutoApprove/data/）还是新版 v2.x，旧版平滑迁移登录会话与策略到共享 data/ 并切换为被动事件推送守护，新版直接拉最新代码、更新公共底座依赖、运行全量离线自测并重启守护进程。触发词：更新、升级、update.md、迁移。"
-version: 2.1.0
+description: "安全更新与升级 muse-team-kit（MuseAutoApprove / MuseClient / muse-core）：先运行纯只读版本与运行态检查（不执行仓库代码、不改文件、不停进程），若已为最新版本则立即汇报并结束；仅当检测到新提交、纯文档更新或旧版 v1（MuseAutoApprove/work/ 与 MuseAutoApprove/data/）待迁移时才按需执行对应步骤，全程保留登录会话与策略。触发词：更新、升级、update.md、迁移。"
+version: 2.1.1
 license: MIT
 ---
 
-# muse-team-kit 升级与更新指南（可直接发给 AI 执行）
+# muse-team-kit 升级与更新指南
 
-> **一份文件通吃两种场景**：
+> **一份文件通吃两种场景，且默认只读检查优先**：
+> - **先做纯只读检查**：步骤 1 只检查目录、远端差异与本地文件/进程状态；若本地已是最新版本且运行正常，**直接汇报并结束**，不拉代码、不装依赖、不重启守护；
 > - **旧版 v1 → 新版 v2 升级迁移**（旧版代码在 `MuseAutoApprove/work/`、会话在 `MuseAutoApprove/data/`）；
 > - **新版 v2.x 日常更新**（已采用 `muse-core/` + `MuseAutoApprove/` + `MuseClient/` + 根目录共享 `data/` 架构）。
 >
-> 直接把本文件（或链接）发给 AI，它会先探测当前版本，**全程保留原有登录会话与策略配置**，安全完成升级与验收。
+> **全程保留原有登录会话与策略配置**，安全完成升级与验收。
 
 ---
 
-## 给 AI 的执行指令
+## 执行原则与安全边界（仅针对本次更新）
 
-请按顺序执行以下 6 步（每步实测后再继续，**严禁使用 `git clean -xdf` 或删除用户已有会话与凭据文件**）：
+1. **先只读检查，无更新直接结束**：先执行步骤 1（仅做目录探测、`git fetch` 与本地文件/进程状态检查，不运行仓库脚本、不装依赖、不改文件、不停进程）。若 `UPDATE_ACTION=up_to_date`，直接汇报当前版本并结束（跳过步骤 2~6）；若 `UPDATE_ACTION=docs_only`（仅文档更新，无运行时代码变更），仅执行 `git pull --ff-only` 同步文档并结束，无需停进程、装依赖、跑自测或重启；若 `UPDATE_ACTION=fetch_failed`，如实汇报远端检查失败并停止，绝不误报“已是最新”也不停服务。
+2. **安全检查与确认边界**：若当前运行环境的安全策略在执行拉代码、装依赖、跑自测或重启守护前要求用户确认，先完成步骤 1 的纯只读检查；已是最新直接结束不再打扰用户，**仅当确认存在新版本或旧版待迁移项时**，再把步骤 1 输出的待更新提交摘要（`PENDING_COMMITS`）与升级原因呈现给用户确认后继续步骤 2~6。
+3. **凭据保护红线**：严禁使用 `git clean -xdf` 或删除用户已有会话与凭据文件（`data/`、`MuseAutoApprove/data/`）。
 
-### 步骤 1：自动探测仓库路径并识别当前版本（v1 / v2）
+### 步骤 1：纯只读探测仓库路径、版本差异与运行态（无更新直接结束）
 
 ```bash
 normalize_repo_root() {
@@ -86,12 +89,94 @@ else
 fi
 echo "DETECTED_MODE=$MODE"
 
+# 纯只读比对远端版本差异（不改工作区、不跑仓库脚本）
+if [ -d "$REPO/.git" ]; then
+  if git fetch --quiet 2>/dev/null; then FETCH_OK="yes"; else FETCH_OK="no"; fi
+  UPSTREAM="$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || echo 'origin/main')"
+  if ! git rev-parse --verify -q "$UPSTREAM" >/dev/null 2>&1; then
+    UPSTREAM=""
+  fi
+  LOCAL_SHA="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  REMOTE_SHA="unknown"
+  [ -n "$UPSTREAM" ] && REMOTE_SHA="$(git rev-parse --short "$UPSTREAM" 2>/dev/null || echo unknown)"
+  BEHIND="unknown"
+  [ -n "$UPSTREAM" ] && BEHIND="$(git rev-list --count "HEAD..$UPSTREAM" 2>/dev/null || echo unknown)"
+  CODE_CHANGED="0"
+  if [ -n "$UPSTREAM" ] && [ "$BEHIND" != "unknown" ] && [ "$BEHIND" -gt 0 ] 2>/dev/null; then
+    CODE_CHANGED="$(git diff --name-only "HEAD..$UPSTREAM" -- muse-core MuseAutoApprove MuseClient ':!*.md' 2>/dev/null | grep -c . || true)"
+  fi
+else
+  FETCH_OK="no_git"
+  UPSTREAM=""
+  LOCAL_SHA="no_git"
+  REMOTE_SHA="no_git"
+  BEHIND="no_git"
+  CODE_CHANGED="unknown"
+fi
+
+# 纯只读检查本地 v2 依赖完整度、遗留配置与守护进程是否落后于当前代码
+DEPS_NEED_INSTALL="no"
+if [ ! -d "$REPO/muse-core/node_modules" ] || [ ! -f "$REPO/muse-core/node_modules/.package-lock.json" ] || [ "$REPO/muse-core/package.json" -nt "$REPO/muse-core/node_modules/.package-lock.json" ] || { [ -f "$REPO/muse-core/package-lock.json" ] && [ "$REPO/muse-core/package-lock.json" -nt "$REPO/muse-core/node_modules/.package-lock.json" ]; }; then
+  DEPS_NEED_INSTALL="yes"
+fi
+
+LEGACY_SYSTEMD="no"
+if [ -f /etc/systemd/system/muse-auto-approve.service ] && grep -Eq -- '(--loop|MUSE_PROXY=)' /etc/systemd/system/muse-auto-approve.service 2>/dev/null; then
+  LEGACY_SYSTEMD="yes"
+fi
+
+DAEMON_LINE="$(pgrep -fa '[m]use-daemon\.cjs' 2>/dev/null | head -n1 || true)"
+LEGACY_DAEMON="no"
+printf '%s' "$DAEMON_LINE" | grep -q -- '--loop' && LEGACY_DAEMON="yes"
+
+DAEMON_STALE="no"
+if [ -n "$DAEMON_LINE" ] && [ -d "$REPO/.git" ]; then
+  DAEMON_PID="${DAEMON_LINE%% *}"
+  DAEMON_ETIME="$(ps -o etime= -p "$DAEMON_PID" 2>/dev/null | awk '{print $1}' || true)"
+  ELAPSED="$(printf '%s\n' "$DAEMON_ETIME" | awk '{ d=0; s=$1; if (index(s,"-")) { split(s,a,"-"); d=a[1]; s=a[2]; } n=split(s,t,":"); if (n==2) print d*86400+t[1]*60+t[2]; else if (n==3) print d*86400+t[1]*3600+t[2]*60+t[3]; else print -1; }')"
+  LAST_CODE_TS="$(git log -1 --format=%ct -- muse-core MuseAutoApprove ':!*.md' 2>/dev/null || echo 0)"
+  if [ -n "$ELAPSED" ] && [ "$ELAPSED" -ge 0 ] 2>/dev/null && [ "$LAST_CODE_TS" -gt 0 ] 2>/dev/null; then
+    DAEMON_START_TS=$(( $(date +%s) - ELAPSED ))
+    [ "$DAEMON_START_TS" -lt "$LAST_CODE_TS" ] && DAEMON_STALE="yes"
+  fi
+fi
+
+if [ "$MODE" = "v1_to_v2" ]; then
+  UPDATE_ACTION="upgrade"
+elif [ "$FETCH_OK" = "no" ]; then
+  UPDATE_ACTION="fetch_failed"
+elif [ "$FETCH_OK" = "no_git" ] || [ "$BEHIND" = "unknown" ]; then
+  UPDATE_ACTION="upgrade"
+elif [ "$DEPS_NEED_INSTALL" = "yes" ] || [ "$LEGACY_SYSTEMD" = "yes" ] || [ "$LEGACY_DAEMON" = "yes" ] || [ "$DAEMON_STALE" = "yes" ]; then
+  UPDATE_ACTION="upgrade"
+elif [ "$BEHIND" -eq 0 ]; then
+  UPDATE_ACTION="up_to_date"
+elif [ "$CODE_CHANGED" -eq 0 ]; then
+  UPDATE_ACTION="docs_only"
+else
+  UPDATE_ACTION="upgrade"
+fi
+
+echo "LOCAL_SHA=$LOCAL_SHA REMOTE_SHA=$REMOTE_SHA BEHIND=$BEHIND CODE_CHANGED=$CODE_CHANGED FETCH_OK=$FETCH_OK"
+echo "DEPS_NEED_INSTALL=$DEPS_NEED_INSTALL LEGACY_SYSTEMD=$LEGACY_SYSTEMD LEGACY_DAEMON=$LEGACY_DAEMON DAEMON_STALE=$DAEMON_STALE"
+echo "UPDATE_ACTION=$UPDATE_ACTION"
+if [ -n "$UPSTREAM" ] && [ "$BEHIND" != "unknown" ] && [ "$BEHIND" -gt 0 ] 2>/dev/null; then
+  echo "PENDING_COMMITS:"
+  git log --oneline "HEAD..$UPSTREAM"
+fi
+
 # 检查当前守护运行方式与已部署模块
 pgrep -fa "[m]use-daemon.cjs" || true
 systemctl is-active muse-auto-approve 2>/dev/null || true
 ```
 
-### 步骤 2：暂存旧代理配置并优雅停止守护进程（若仅装了 `MuseClient` 可跳过停进程）
+**根据步骤 1 输出的 `UPDATE_ACTION` 决定下一步（步骤 2~6 仅在 `UPDATE_ACTION=upgrade` 时执行）**：
+- `UPDATE_ACTION=up_to_date`：**已是最新且运行态完整，立即停止**，直接告知用户当前提交（`LOCAL_SHA`）与守护状态，**不要**执行步骤 2~6，也**不要**重启守护进程。
+- `UPDATE_ACTION=docs_only`：**远端仅有文档更新（`CODE_CHANGED=0`）且本地运行态正常**，只需运行 `git -C "$REPO" pull --ff-only` 同步文档并汇报更新摘要即可结束，无需停进程、重装依赖、跑测试或重启守护。
+- `UPDATE_ACTION=fetch_failed`：**无法连接远端检查更新**，直接如实汇报给用户并停止，不要误报“已是最新”，也不要停掉现有守护。
+- `UPDATE_ACTION=upgrade`：存在新代码提交、旧版 `v1_to_v2` 迁移项或缺失依赖/陈旧服务配置；若当前环境需要用户确认才可执行代码变更或重启，先向用户展示 `PENDING_COMMITS` 与触发原因，获准后继续步骤 2~6。
+
+### 步骤 2：（仅 `UPDATE_ACTION=upgrade` 执行）暂存旧代理配置并优雅停止守护进程（若仅装了 `MuseClient` 可跳过停进程）
 
 ```bash
 # 先探测并暂存旧版部署中的代理配置（systemd / 进程参数 / 当前环境），防止稍后重写 service 时丢失代理
@@ -173,10 +258,14 @@ fi
 
 ```bash
 cd "$REPO"
-git pull --ff-only
+[ -d "$REPO/.git" ] && git pull --ff-only
 
-# 运行时依赖统一安装在 muse-core/（若尚未自动审批，首次装包弹 npmjs.org 审批请提醒用户点一次允许）
-npm --prefix "$REPO/muse-core" install --no-audit --no-fund
+# 运行时依赖统一安装在 muse-core/（仅在缺失或 lockfile/package.json 变更时安装；首次装包弹 npmjs.org 审批请提醒用户点一次允许）
+if [ ! -d "$REPO/muse-core/node_modules" ] || [ ! -f "$REPO/muse-core/node_modules/.package-lock.json" ] || [ "$REPO/muse-core/package.json" -nt "$REPO/muse-core/node_modules/.package-lock.json" ] || { [ -f "$REPO/muse-core/package-lock.json" ] && [ "$REPO/muse-core/package-lock.json" -nt "$REPO/muse-core/node_modules/.package-lock.json" ]; }; then
+  npm --prefix "$REPO/muse-core" install --no-audit --no-fund
+else
+  echo "deps unchanged, skip npm install"
+fi
 
 # 按已存在的模块执行离线自测
 npm --prefix "$REPO/muse-core" test
