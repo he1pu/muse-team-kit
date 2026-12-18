@@ -172,7 +172,7 @@ systemctl is-active muse-auto-approve 2>/dev/null || true
 
 **根据步骤 1 输出的 `UPDATE_ACTION` 决定下一步（步骤 2~6 仅在 `UPDATE_ACTION=upgrade` 时执行）**：
 - `UPDATE_ACTION=up_to_date`：**已是最新且运行态完整，立即停止**，直接告知用户当前提交（`LOCAL_SHA`）与守护状态，**不要**执行步骤 2~6，也**不要**重启守护进程。
-- `UPDATE_ACTION=docs_only`：**远端仅有文档更新（`CODE_CHANGED=0`）且本地运行态正常**，只需运行 `git -C "$REPO" pull --ff-only` 同步文档并汇报更新摘要即可结束，无需停进程、重装依赖、跑测试或重启守护。
+- `UPDATE_ACTION=docs_only`：**远端仅有文档更新（`CODE_CHANGED=0`）且本地运行态正常**，只需运行 `git -C "$REPO" pull --ff-only` 同步文档并汇报更新摘要即可结束，无需停进程、重装依赖、跑测试或重启守护。*(若本机同时部署了 `./.tg-collab/` 且本次更新包含 `agent-deploy.md`，可询问用户是否顺便将旧 `charter.md` 备份至 `snapshots/` 并平滑刷新 `./.tg-collab/` 宪章与模板——全程保留原群与 `state.yaml`，无需重建群。)*
 - `UPDATE_ACTION=fetch_failed`：**无法连接远端检查更新**，直接如实汇报给用户并停止，不要误报“已是最新”，也不要停掉现有守护。
 - `UPDATE_ACTION=upgrade`：存在新代码提交、旧版 `v1_to_v2` 迁移项或缺失依赖/陈旧服务配置；若当前环境需要用户确认才可执行代码变更或重启，先向用户展示 `PENDING_COMMITS` 与触发原因，获准后继续步骤 2~6。
 

@@ -155,9 +155,11 @@ if [ -d "$REPO/.git" ]; then
   [ -n "$UPSTREAM" ] && BEHIND="$(git rev-list --count "HEAD..$UPSTREAM" 2>/dev/null || echo unknown)"
   CODE_CHANGED="0"
   UPDATE_MD_CHANGED="no"
+  AGENT_DEPLOY_CHANGED="no"
   if [ -n "$UPSTREAM" ] && [ "$BEHIND" != "unknown" ] && [ "$BEHIND" -gt 0 ] 2>/dev/null; then
     CODE_CHANGED="$(git diff --name-only "HEAD..$UPSTREAM" -- muse-core MuseAutoApprove MuseClient ':!*.md' 2>/dev/null | grep -c . || true)"
     [ -n "$(git diff --name-only "HEAD..$UPSTREAM" -- update.md 2>/dev/null)" ] && UPDATE_MD_CHANGED="yes"
+    [ -n "$(git diff --name-only "HEAD..$UPSTREAM" -- agent-deploy.md 2>/dev/null)" ] && AGENT_DEPLOY_CHANGED="yes"
   fi
 else
   FETCH_OK="no_git"
@@ -167,6 +169,15 @@ else
   BEHIND="no_git"
   CODE_CHANGED="unknown"
   UPDATE_MD_CHANGED="unknown"
+  AGENT_DEPLOY_CHANGED="unknown"
+fi
+
+TG_TEMPLATE_OUTDATED="na"
+if [ "$TG_COLLAB_INSTALLED" = "yes" ] && [ -f "$REPO/agent-deploy.md" ]; then
+  TG_TEMPLATE_OUTDATED="no"
+  if [ -f "$TG_COLLAB_DIR/template-agent-deploy.md" ] && ! cmp -s "$REPO/agent-deploy.md" "$TG_COLLAB_DIR/template-agent-deploy.md"; then
+    TG_TEMPLATE_OUTDATED="yes"
+  fi
 fi
 
 # 5) 纯只读检查依赖完整度、遗留配置与守护进程状态
@@ -236,7 +247,7 @@ else
   UPDATE_ACTION="upgrade"
 fi
 
-echo "LOCAL_SHA=$LOCAL_SHA REMOTE_SHA=$REMOTE_SHA BEHIND=$BEHIND CODE_CHANGED=$CODE_CHANGED FETCH_OK=$FETCH_OK UPDATE_MD_CHANGED=$UPDATE_MD_CHANGED"
+echo "LOCAL_SHA=$LOCAL_SHA REMOTE_SHA=$REMOTE_SHA BEHIND=$BEHIND CODE_CHANGED=$CODE_CHANGED FETCH_OK=$FETCH_OK UPDATE_MD_CHANGED=$UPDATE_MD_CHANGED AGENT_DEPLOY_CHANGED=$AGENT_DEPLOY_CHANGED TG_TEMPLATE_OUTDATED=$TG_TEMPLATE_OUTDATED"
 echo "DEPS_NEED_INSTALL=$DEPS_NEED_INSTALL LEGACY_SYSTEMD=$LEGACY_SYSTEMD LEGACY_DAEMON=$LEGACY_DAEMON DAEMON_STALE=$DAEMON_STALE"
 echo "DAEMON_RUNNING=$DAEMON_RUNNING SYSTEMD_STATUS=$SYSTEMD_STATUS"
 echo "HAS_COOKIES=$HAS_COOKIES HAS_CREDENTIALS=$HAS_CREDENTIALS HAS_PROXY_CONFIG=$HAS_PROXY_CONFIG HAS_POLICY_FILE=$HAS_POLICY_FILE HAS_LOGIN_BLOCKED=$HAS_LOGIN_BLOCKED HAS_STOP_FILE=$HAS_STOP_FILE"
@@ -264,7 +275,7 @@ fi
   - 需要升级/迁移（`UPDATE_ACTION=upgrade`）→ 标明原因（如旧版 v1 待迁移、发现 `<BEHIND>` 个新提交含 `<CODE_CHANGED>` 处代码变更、缺少底座依赖、或运行中进程落后于当前代码）
   - 远端检查失败（`UPDATE_ACTION=fetch_failed`）→「暂时连不上远端检查更新（已保持现有环境不动）」
 - **已安装模块**：
-  - Telegram 多 AI 群：`已部署 / 未部署`（若 `TG_CHECKPOINT=yes`，高亮提醒有未完成的开局断点可续跑）
+  - Telegram 多 AI 群：`已部署 / 未部署`（若 `TG_CHECKPOINT=yes`，高亮提醒有未完成的开局断点可续跑；若 `AGENT_DEPLOY_CHANGED=yes` 或 `TG_TEMPLATE_OUTDATED=yes`，提示 `agent-deploy.md` 有新版，可备份旧 `charter.md` 后平滑同步至 `./.tg-collab/`，保留现有群与花名册）
   - Muse 自动审批（`MuseAutoApprove`）：`运行中 / 已停止 / 未安装`（标注 `systemd` 或后台进程）
   - Muse 无浏览器客户端（`MuseClient`）：`已安装 / 未安装`
 - **共享凭据与告警（脱敏）**：
@@ -292,11 +303,11 @@ fi
 | 用户选择 | 按需加载的子手册与执行方式（**不预加载无关手册**） |
 | :--- | :--- |
 | **1. 安装 / 增装** | • **仅装 Telegram 多 AI 群**：不需克隆全仓，直接读取 `$REPO/agent-deploy.md`（若未克隆仓库则读 `https://raw.githubusercontent.com/he1pu/muse-team-kit/main/agent-deploy.md`）按流程执行。<br>• **装 `MuseAutoApprove`**：未克隆时先克隆到 `$HOME/workspace/muse-team-kit`（或用户指定持久目录），再按 `$REPO/muse-auto-approve.md` 执行。<br>• **装 `MuseClient`**：同上，按 `$REPO/muse-client.md` 执行。<br>• **多选同装**：按需依次执行，同目录下自动共用 `muse-core/`、`data/cookies.json` 与 `data/proxy.json`。 |
-| **2. 升级 / 更新** | • **`up_to_date`**：直接汇报当前版本与守护状态并结束。<br>• **`docs_only`**：仅执行 `git -C "$REPO" pull --ff-only` 同步文档并结束。<br>• **`fetch_failed`**：如实说明无法连接远端，保持现状不改动。<br>• **`upgrade`（含旧版 `v1_to_v2`）**：**优先获取最新升级指南**——若 `HAS_LOCAL_UPDATE_MD=no` 或 `UPDATE_MD_CHANGED=yes`，先用 `git -C "$REPO" show "$UPSTREAM:update.md"` 读取远端新版 `update.md`（非 git 安装读取 `https://raw.githubusercontent.com/he1pu/muse-team-kit/main/update.md`）；否则直接读 `$REPO/update.md`。**严禁在执行旧版 v1 数据迁移步骤前先行 `git pull`**，按 `update.md` 步骤 2~6 执行。 |
+| **2. 升级 / 更新** | • **`up_to_date`**：直接汇报当前版本与守护状态并结束（若同时检测到 `TG_TEMPLATE_OUTDATED=yes`，可顺便询问是否将新版 `agent-deploy.md` 平滑同步进 `./.tg-collab/`，自动备份旧 `charter.md` 并完整保留 `state.yaml`）。<br>• **`docs_only`**：仅执行 `git -C "$REPO" pull --ff-only` 同步文档（绝不重启 `MuseAutoApprove`）；若 `TG_COLLAB_INSTALLED=yes` 且 `AGENT_DEPLOY_CHANGED=yes`，同步后询问是否顺带备份并刷新 `./.tg-collab/charter.md` 与 `template-agent-deploy.md`（保留原群与花名册）。<br>• **`fetch_failed`**：如实说明无法连接远端，保持现状不改动。<br>• **`upgrade`（含旧版 `v1_to_v2`）**：**优先获取最新升级指南**——若 `HAS_LOCAL_UPDATE_MD=no` 或 `UPDATE_MD_CHANGED=yes`，先用 `git -C "$REPO" show "$UPSTREAM:update.md"` 读取远端新版 `update.md`（非 git 安装读取 `https://raw.githubusercontent.com/he1pu/muse-team-kit/main/update.md`）；否则直接读 `$REPO/update.md`。**严禁在执行旧版 v1 数据迁移步骤前先行 `git pull`**，按 `update.md` 步骤 2~6 执行。 |
 | **3. 查看配置与状态** | 根据用户想看的范围（全部或指定模块）直接运行只读命令并脱敏汇报：<br>• **共享代理**：`node "$REPO/muse-core/lib/proxy.cjs" get`（自动脱敏账号密码）<br>• **自动审批**：`node "$REPO/MuseAutoApprove/muse-daemon.cjs" --check` 与 `node "$REPO/MuseAutoApprove/lib/policy.cjs" show`<br>• **客户端与额度**：`node "$REPO/MuseClient/muse-cli.cjs" auth status` 与 `node "$REPO/MuseClient/muse-cli.cjs" quota`<br>• **TG 多 AI 群**：读取 `$TG_COLLAB_DIR/state.yaml` 摘要角色、绑定群与当前规矩版本（严禁输出任何 Bot Token 或个人隐私） |
-| **4. 修改配置与参数** | • **审批策略 / 延时热切**：`node "$REPO/MuseAutoApprove/lib/policy.cjs" set ...`（收紧/暂停/改延时可直接热切；**放宽为 `allow_always` 或 `scope=entity` 必须先经用户明确确认**）。<br>• **共享代理 / 直连**：`node "$REPO/muse-core/lib/proxy.cjs" set <url>` 或 `clear`（双方 ≤ 2 秒热生效）。<br>• **多账号隔离**：提示可通过 `--data-dir <目录>` 或 `MUSE_DATA_DIR` 隔离。<br>• **平台权限 / 浏览器 / 安全存储**：参照 `$REPO/muse-client.md`（遵循“先对话让 AI 自理，无权限再走接口”）。<br>• **TG 群规 / 称呼 / 信任度**：参照 `$REPO/agent-deploy.md` 与 `./.tg-collab/charter.md`（提权需创始人亲批）。 |
+| **4. 修改配置与参数** | • **审批策略 / 延时热切**：`node "$REPO/MuseAutoApprove/lib/policy.cjs" set ...`（收紧/暂停/改延时可直接热切；**放宽为 `allow_always` 或 `scope=entity` 必须先经用户明确确认**）。<br>• **共享代理 / 直连**：`node "$REPO/muse-core/lib/proxy.cjs" set <url>` 或 `clear`（双方 ≤ 2 秒热生效）。<br>• **多账号隔离**：提示可通过 `--data-dir <目录>` 或 `MUSE_DATA_DIR` 隔离。<br>• **平台权限 / 浏览器 / 安全存储**：参照 `$REPO/muse-client.md`（遵循“先对话让 AI 自理，无权限再走接口”）。<br>• **TG 群规 / 称呼 / 信任度 / 更换节点 Bot**：参照 `$REPO/agent-deploy.md` 与 `./.tg-collab/charter.md`（提权或更换 `ceo` 绑定 Bot 需创始人亲批；更换/自换绑节点 Bot 见模块 C.4）。 |
 | **5. 启停与模式切换** | • **自动审批**：参照 `$REPO/muse-auto-approve.md` 第七章（`touch data/muse-daemon.stop` 优雅停止、`systemctl` 启停、或热切 `paused` / 恢复）。<br>• **TG 群协作**：在对应群或由总管执行「全体停手 / 恢复协作」。 |
-| **6. 登录与解熔断** | • **登录 / 补登**：参照 `$REPO/muse-auto-approve.md`（OTP 读取邮箱前须先向用户说明检索范围并经本次同意）或 `$REPO/muse-client.md` 第三章。<br>• **解除熔断**：提醒用户去网页端确认账号正常后，经确认清理 `data/LOGIN_BLOCKED` 与 `data/login-attempts.json`。 |
-| **7. 体检与排障** | • **自动审批**：执行 `--check`、查看 `log/daemon-log.ndjson` 与 `log/auto-approve-log.ndjson`；若整机重建服务丢失，按 `$REPO/muse-auto-approve.md` 第八章 8.1 节自愈补回。<br>• **客户端**：参照 `$REPO/muse-client.md` 第六章第 2 节（`auth status`、`vm health`、`quota`、`approval list`）。<br>• **TG 群**：参照 `$REPO/README.md` 排障表或 `$REPO/agent-deploy.md` 排查 `Group Privacy` / `/setbot2bot` / 超级群 ID 变更。 |
+| **6. 登录与解熔断** | • **登录 / 补登**：参照 `$REPO/muse-auto-approve.md`（OTP 读取邮箱前须先向用户说明检索范围并经本次同意）或 `$REPO/muse-client.md` 第三章。<br>• **解除熔断**：提醒用户去网页端确认账号正常后，经确认清理 `data/LOGIN_BLOCKED` 与 `data/login-attempts.json`。<br>• **更换 / 自换绑节点 TG Bot**：按 `$REPO/agent-deploy.md` 模块 C.4 执行（先开 Bot-to-Bot 与隐私模式，再替换本地 Token 并同步群内 `user_id`，更换 `ceo` 须创始人亲批）。 |
+| **7. 体检与排障** | • **自动审批**：执行 `--check`、查看 `log/daemon-log.ndjson` 与 `log/auto-approve-log.ndjson`；若整机重建服务丢失，按 `$REPO/muse-auto-approve.md` 第八章 8.1 节自愈补回。<br>• **客户端**：参照 `$REPO/muse-client.md` 第六章第 2 节（`auth status`、`vm health`、`quota`、`approval list`）。<br>• **TG 群**：参照 `$REPO/README.md` 排障表或 `$REPO/agent-deploy.md` 排查 `Bot-to-Bot Communication Mode`（`@BotFather` 小程序 `Open → Bot Settings`）、`Group Privacy`（改完需踢出重拉）或超级群 ID 变更。 |
 | **8. 日常快捷操作** | 按 `$REPO/muse-client.md` 第四章执行（主聊/旁聊、`vault fulfill-card`、`connectors connect`、`devices`、`data export` 等；高危操作必须 `--confirm` 且经用户确认）。 |
 | **9. 卸载与清理** | **必须先向用户确认具体清理范围**再执行：<br>• 仅卸 `MuseAutoApprove` / 仅卸 `MuseClient`：按对应手册卸载小节保留共享 `muse-core/` 与会话；<br>• 无痕退出 TG 群：删掉 `./.tg-collab/` 目录与入口文件末尾 `TG-COLLAB` 标记行；<br>• 清理 v1 迁移旧残留或彻底卸载整套：停止进程与服务后经最终确认再删除。 |
